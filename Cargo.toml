@@ -1,7 +1,16 @@
 [package]
 name = "cefust"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.6", features = ["derive"] }
+# --trace only. sha2 for the digests; whoami reads the operator's identity through
+# getpwuid/gethostname rather than the forgeable $USER and $HOSTNAME; chrono for
+# RFC 3339 timestamps with a real UTC offset.
+#
+# chrono's default-features = false is load-bearing: it keeps wasm-bindgen and
+# js-sys out of the tree. "clock" is what provides Local, and pulls iana-time-zone.
+sha2 = "0.11"
+whoami = "2.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

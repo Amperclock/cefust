@@ -1,17 +1,24 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use chrono::Local;
 use clap::Parser;
 
 mod custom_structures;
+mod trace;
 use custom_structures::ExtensionPairs;
 use custom_structures::LogFormat;
 use custom_structures::ParsedLine;
 
 /// Convert CEF logs into a single CSV file.
 #[derive(Parser)]
+// --trace reports the version, so it should be possible to ask for it directly.
+// clap's default short for this is a capital -V, which does not clash with -v.
+#[command(version)]
 struct Args {
     /// CEF file, or a directory of them, to convert
     #[arg(short = 'i', long = "input")]
@@ -29,16 +36,32 @@ struct Args {
     /// single file, which is converted whatever it happens to be called.
     #[arg(short = 'e', long = "ext", default_value = "cef")]
     ext: String,
+    /// Write a transcript of the conversion next to the output, recording the
+    /// operator, this binary, and a SHA-256 of every file read and written
+    #[arg(short = 't', long = "trace")]
+    trace: bool,
 }
 
 fn main() {
+    // Captured first, and with args_os rather than args: the latter panics on a
+    // non-UTF-8 argument, which a tool whose job is to record what it was given
+    // must never do.
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let started = Local::now();
+
     let args = Args::parse();
     let format = args.log_format;
 
-    // Both checks run before any work, so a bad path fails immediately rather
-    // than after reading every input.
+    // Every check runs before any work, so a bad path fails immediately rather
+    // than after reading every input -- and before the output is opened, so a
+    // failure here cannot cost the user an earlier CSV.
     let inputs = collect_input_files(&args.input, &args.ext).unwrap_or_else(|error| fail(error));
+    check_not_an_input(&inputs, &args.output, "output").unwrap_or_else(|error| fail(error));
     check_output_writable(&args.output).unwrap_or_else(|error| fail(error));
+
+    let trace_dest = args.trace.then(|| {
+        check_trace_destination(&inputs, &args.output).unwrap_or_else(|error| fail(error))
+    });
 
     println!(
         "{} file(s) -> {} ({:?} format)",
@@ -52,13 +75,38 @@ fn main() {
         }
     }
 
+    // Timed in two segments so the debug print between them stays out of the
+    // figure: what --trace reports is the conversion, not the terminal.
+    let clock = Instant::now();
+
     // Get unique keys, across every input, so the single CSV has one stable
     // set of columns
     let extension_keys = get_unique_keys(&inputs, format);
+    let mut conversion = clock.elapsed();
     println!("{:?}", &extension_keys);
 
     // Get data and stream it out as CSV
+    let clock = Instant::now();
     get_data(&inputs, &extension_keys, format, &args.output);
+    conversion += clock.elapsed();
+
+    if let Some(dest) = trace_dest {
+        let run = trace::Run {
+            argv: &argv,
+            inputs: &inputs,
+            output: &args.output,
+            started,
+            conversion,
+        };
+
+        // The CSV is on disk and correct by now, so a transcript that cannot be
+        // written is a warning rather than a failure: the exit status should go
+        // on meaning "did the conversion succeed".
+        match trace::write(&dest, &run) {
+            Ok(()) => println!("trace -> {}", dest.display()),
+            Err(error) => eprintln!("warning: could not write the trace file: {error}"),
+        }
+    }
 }
 
 fn fail(message: String) -> ! {
@@ -130,6 +178,76 @@ fn check_readable(path: &Path) -> Result<(), String> {
     File::open(path)
         .map(|_| ())
         .map_err(|error| format!("cannot read '{}': {error}", path.display()))
+}
+
+// The output must not be one of the inputs. Without this, an -o pointing at an
+// input is truncated by File::create in the second pass before the first pass
+// has read it, silently destroying the log and leaving a header-only CSV. With
+// --trace it is worse still: the transcript would go on to attest to the digest
+// of a file cefust itself emptied.
+//
+// Paths are compared canonically, so neither a symlink nor a "./" prefix slips
+// past. The output usually does not exist yet, so its parent is resolved and the
+// file name rejoined rather than canonicalizing the whole path.
+fn check_not_an_input(inputs: &[PathBuf], path: &Path, what: &str) -> Result<(), String> {
+    let Some(name) = path.file_name() else {
+        return Err(format!("{what} '{}' has no file name", path.display()));
+    };
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+
+    // When the path already exists, canonicalize it whole: that resolves a
+    // symlink sitting *at* the destination, which File::create would happily
+    // follow and truncate. Otherwise resolve the parent and rejoin the name,
+    // since a path that is about to be created cannot be canonicalized. A
+    // parent that will not resolve either is reported by check_output_writable,
+    // which gives the clearer message.
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => match parent.canonicalize() {
+            Ok(parent) => parent.join(name),
+            Err(_) => return Ok(()),
+        },
+    };
+
+    for input in inputs {
+        if input.canonicalize().is_ok_and(|input| input == resolved) {
+            return Err(format!(
+                "{what} '{}' is also an input; it would be overwritten before it could be read",
+                path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// Works out where --trace will write and proves it can, all before the first
+// pass, so a bad destination fails the run outright instead of surfacing once
+// the CSV is already written.
+fn check_trace_destination(inputs: &[PathBuf], output: &Path) -> Result<PathBuf, String> {
+    // summary_path only declines when the output has no file name at all, and
+    // check_output_writable would reject such a path as a directory anyway --
+    // but it returns an Option, so say what happened rather than unwrap it.
+    let dest = trace::summary_path(output).ok_or_else(|| {
+        format!(
+            "cannot place a trace file next to output '{}'",
+            output.display()
+        )
+    })?;
+
+    // Reachable: a traced run over a directory drops the transcript into it, and
+    // with a matching --ext a later run picks that transcript up as an input.
+    check_not_an_input(inputs, &dest, "trace file")?;
+
+    // Reused verbatim, so its wording (and the tests pinning that wording) stay
+    // put; the prefix says which of the two files is at fault.
+    check_output_writable(&dest).map_err(|error| format!("trace {error}"))?;
+
+    Ok(dest)
 }
 
 // Proves the destination can be written before the first pass starts. The file
@@ -382,6 +500,46 @@ mod tests {
         let csv = std::fs::read_to_string(&output).unwrap();
         let _ = std::fs::remove_file(&output);
         csv
+    }
+
+    // Runs the whole pipeline with tracing on. Returns the CSV's path, still on
+    // disk so the caller can hash it, and the transcript that described it.
+    fn convert_with_trace(input: &Path, ext: &str, format: LogFormat) -> (PathBuf, String) {
+        let output = temp_path("out");
+        let inputs = collect_input_files(input, ext).unwrap();
+
+        check_not_an_input(&inputs, &output, "output").unwrap();
+        check_output_writable(&output).unwrap();
+        let dest = check_trace_destination(&inputs, &output).unwrap();
+
+        let clock = Instant::now();
+        let extension_keys = get_unique_keys(&inputs, format);
+        get_data(&inputs, &extension_keys, format, &output);
+
+        let run = trace::Run {
+            argv: &[OsString::from("cefust")],
+            inputs: &inputs,
+            output: &output,
+            started: Local::now(),
+            conversion: clock.elapsed(),
+        };
+        trace::write(&dest, &run).unwrap();
+
+        let transcript = std::fs::read_to_string(&dest).unwrap();
+        let _ = std::fs::remove_file(&dest);
+        (output, transcript)
+    }
+
+    // Digests a file without going through trace.rs, so the transcript is
+    // checked against an independent computation rather than against itself.
+    fn digest_of(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+
+        let bytes = std::fs::read(path).unwrap();
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     // Builds a scratch directory holding the given (filename, contents) pairs.
@@ -640,6 +798,145 @@ mod tests {
             std::fs::read_to_string(&output).unwrap(),
             "previous contents"
         );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    // ---------- the trace transcript ----------
+
+    #[test]
+    fn an_output_that_is_also_an_input_is_rejected() {
+        // Without this the second pass truncates the input before the first
+        // pass reads it, destroying the log and leaving a header-only CSV.
+        let input = temp_path("both");
+        std::fs::write(&input, "a=1\n").unwrap();
+
+        let inputs = collect_input_files(&input, "cef").unwrap();
+        let error = check_not_an_input(&inputs, &input, "output").unwrap_err();
+
+        assert!(error.contains("is also an input"), "{error}");
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), "a=1\n");
+        let _ = std::fs::remove_file(&input);
+    }
+
+    #[test]
+    fn an_output_that_reaches_an_input_by_another_route_is_still_rejected() {
+        // "./name" and a bare "name" are the same file; the check canonicalizes
+        // so neither spelling gets through.
+        let dir = temp_dir_with(&[("a.cef", "a=1\n")]);
+        let inputs = collect_input_files(&dir, "cef").unwrap();
+
+        let indirect = dir.join(".").join("a.cef");
+        let error = check_not_an_input(&inputs, &indirect, "output").unwrap_err();
+
+        assert!(error.contains("is also an input"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_symlinked_onto_an_input_is_rejected() {
+        // File::create follows the link and truncates its target, so resolving
+        // only the parent directory would miss this.
+        let dir = temp_dir_with(&[("a.cef", "a=1\n")]);
+        let inputs = collect_input_files(&dir, "cef").unwrap();
+
+        let link = dir.join("out.csv");
+        std::os::unix::fs::symlink(dir.join("a.cef"), &link).unwrap();
+
+        let error = check_not_an_input(&inputs, &link, "output").unwrap_err();
+        assert!(error.contains("is also an input"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trace_file_that_would_land_on_an_input_is_rejected() {
+        // A traced run drops its transcript beside the CSV; with a matching
+        // --ext a later run over that directory picks it up as an input.
+        let dir = temp_dir_with(&[("out_summary.txt", "a=1\n"), ("a.txt", "b=2\n")]);
+        let inputs = collect_input_files(&dir, "txt").unwrap();
+
+        let error = check_trace_destination(&inputs, &dir.join("out.csv")).unwrap_err();
+
+        assert!(error.contains("trace file"), "{error}");
+        assert!(error.contains("is also an input"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_trace_destination_is_validated_before_any_conversion_runs() {
+        let output = temp_path("absent-dir").join("out.csv");
+        let error = check_trace_destination(&[], &output).unwrap_err();
+
+        assert!(error.starts_with("trace "), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn validating_the_trace_destination_does_not_truncate_an_existing_transcript() {
+        // Same contract as the CSV: a run that fails later must not have cost
+        // the user the previous transcript.
+        let output = temp_path("out");
+        let dest = trace::summary_path(&output).unwrap();
+        std::fs::write(&dest, "previous transcript").unwrap();
+
+        check_trace_destination(&[], &output).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "previous transcript"
+        );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn the_recorded_output_hash_matches_the_csv_that_was_written() {
+        // Catches hashing the wrong file, hashing before the write, and a
+        // missing flush, all at once.
+        let input = temp_path("in");
+        std::fs::write(&input, "a=1 b=2\nc=3\n").unwrap();
+
+        let (output, transcript) = convert_with_trace(&input, "cef", LogFormat::Extension);
+        let digest = digest_of(&output);
+
+        assert!(
+            transcript.contains(&digest),
+            "{digest} missing from:\n{transcript}"
+        );
+
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn the_recorded_input_hash_matches_every_file_that_was_converted() {
+        let dir = temp_dir_with(&[("a.cef", "a=1\n"), ("b.cef", "b=2\n")]);
+        let (output, transcript) = convert_with_trace(&dir, "cef", LogFormat::Extension);
+
+        assert!(transcript.contains("inputs (2):"), "{transcript}");
+        for name in ["a.cef", "b.cef"] {
+            let digest = digest_of(&dir.join(name));
+            assert!(
+                transcript.contains(&digest),
+                "{name} digest {digest} missing from:\n{transcript}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn the_transcript_records_the_arguments_it_was_given() {
+        let input = temp_path("in");
+        std::fs::write(&input, "a=1\n").unwrap();
+
+        let (output, transcript) = convert_with_trace(&input, "cef", LogFormat::Extension);
+
+        assert!(transcript.contains("arguments:"), "{transcript}");
+        assert!(transcript.contains("[0] cefust"), "{transcript}");
+
+        let _ = std::fs::remove_file(&input);
         let _ = std::fs::remove_file(&output);
     }
 }

@@ -8,6 +8,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Written collaboratively with an LLM ("vibecoded"); the parser is tested and benchmarked, but
 treat unfamiliar corners as unverified rather than assuming intent.
 
+### Dependencies
+
+Four, and the feature sets are deliberate — do not "tidy" them:
+
+| Crate | Why |
+| --- | --- |
+| `clap` (derive) | the CLI |
+| `sha2` | digests for `--trace` |
+| `whoami` | operator identity via `getpwuid`/`gethostname`, not the forgeable `$USER`/`$HOSTNAME` |
+| `chrono` (`default-features = false`, `clock` + `std`) | RFC 3339 timestamps with a real offset |
+
+`chrono`'s `default-features = false` keeps `wasm-bindgen` and `js-sys` out of the tree; restoring
+the defaults pulls both in for nothing. `clock` is what provides `Local`.
+
 Binary-only crate — there is no lib target, so **`cargo test --lib` fails**. Unit tests live in
 `#[cfg(test)] mod tests` blocks inside each source file, which is deliberate: most of the parsing
 logic is private and only reachable from the same module.
@@ -16,7 +30,7 @@ logic is private and only reachable from the same module.
 
 ```bash
 cargo build --release          # binary at target/release/cefust
-cargo test                     # 57 unit tests
+cargo test                     # 83 unit tests
 cargo test unescape            # run tests matching a substring
 cargo test -- --nocapture      # see println! output from tests
 cargo fmt && cargo fmt --check  # repo is rustfmt-clean; keep it that way
@@ -29,6 +43,7 @@ Run it against the checked-in sample:
 
 ```bash
 cargo run --release -- -i forti_sample.cef -o /tmp/out.csv -f syslog
+cargo run --release -- -i forti_sample.cef -o /tmp/out.csv -f syslog -t   # + transcript
 ```
 
 ## CLI surface
@@ -40,18 +55,29 @@ cargo run --release -- -i forti_sample.cef -o /tmp/out.csv -f syslog
 | `-f`, `--format` | `extension` | `syslog` / `plain` / `extension`; a clap `ValueEnum`, so a bad value is rejected with the valid list rather than silently defaulting |
 | `-e`, `--ext` | `cef` | Directory input only; a leading dot is tolerated |
 | `-v`, `--verbose` | off | Lists the resolved input files, nothing more |
+| `-t`, `--trace` | off | Writes `<output-stem>_summary.txt` beside the CSV; see *The trace transcript* |
+| `-V`, `--version` | — | Added with `-t`, since the transcript reports a version |
 
-Help text comes from `///` doc comments on `Args` (`main.rs:13`), and `README.md` reproduces the
+Help text comes from `///` doc comments on `Args` (`main.rs:22`), and `README.md` reproduces the
 `--help` block verbatim. Change one, change the other — nothing enforces it.
+
+Version lives in `Cargo.toml` only; `--version` and the transcript both read `CARGO_PKG_VERSION`.
+Two places do hard-code it and need updating by hand on a bump: the sample transcript and the
+Status heading in `README.md`. Every version bump also gets a one-line row in the README's
+**Changelog** table — newest first, with the date.
 
 ## Architecture
 
-Two source files with a hard split of responsibility:
+Three source files. The rule that matters is the purity split, not the file count:
 
 | File | Role |
 | --- | --- |
-| `src/main.rs` | CLI, path resolution and validation, the two passes, CSV writing. All I/O lives here. |
+| `src/main.rs` | CLI, path resolution and validation, the two passes, CSV writing. |
 | `src/custom_structures.rs` | All parsing. Pure functions over `&str`; performs no I/O and knows nothing about files. |
+| `src/trace.rs` | Everything `--trace` writes: hashing, host/program lookup, the transcript. Unreachable without `-t`. |
+
+`trace.rs` was split out rather than folded into `main.rs` to keep the conversion path readable;
+the invariant to preserve is that **`custom_structures.rs` never gains I/O**.
 
 Everything else at the root is documentation or fixtures: `README.md` (user-facing), this file,
 `forti_sample.cef` (the fixture), and two scratch leftovers noted under *Reference data*.
@@ -63,14 +89,21 @@ reading the last line — a device can emit a new key anywhere in the input. The
 (buffering every row) costs memory proportional to input size, so the code reads the inputs
 **twice** instead:
 
-1. `get_unique_keys` (`main.rs:162`) — scans every line of every input, accumulating the union of
+1. `get_unique_keys` (`main.rs:280`) — scans every line of every input, accumulating the union of
    extension keys in first-seen order. That ordering becomes the column layout.
-2. `get_data` (`main.rs:218`) — reopens the inputs, writes the header, then streams one CSV row
+2. `get_data` (`main.rs:336`) — reopens the inputs, writes the header, then streams one CSV row
    per line straight to a `BufWriter`.
 
 Peak memory therefore depends only on the longest single line and the number of distinct columns,
-never on input size. Benchmark to preserve: **102 MB in → 63 MB CSV out, ~1 s, ~2 MB peak RSS**.
-A change that makes memory scale with input size is a regression, not an optimization.
+never on input size. Benchmark to preserve, **without `-t`**: **102 MB in → 63 MB CSV out, ~1 s,
+~2 MB peak RSS**. A change that makes memory scale with input size is a regression, not an
+optimization.
+
+`-t` adds a third full read of every input plus the output and the binary. Measured on one sitting
+(110 MB, 10 files, warm cache): **1.09 s / 6.9 MB traced against 1.01 s / 6.6 MB untraced**. Take
+the two absolute RSS figures as a pair — they were measured together with `/usr/bin/time -l`, which
+reads higher than whatever produced the ~2 MB figure above; the delta is the number that matters.
+Expect a wider time gap on a cold page cache.
 
 Both passes reopen each file by path. An earlier single-file version used `seek(0)` to rewind one
 shared handle; that was removed when directory input landed.
@@ -94,19 +127,40 @@ Lines that don't match are skipped, not fatal.
 
 ### `src/main.rs`
 
-- `main:34` — resolve inputs, validate output, run both passes.
-- `fail:64` — prints `error: …` and exits 1. Deliberately **not** called from the validation
+- `main:45` — capture argv, resolve inputs, validate every destination, run both passes, then
+  write the transcript if `-t` was given.
+- `fail:112` — prints `error: …` and exits 1. Deliberately **not** called from the validation
   functions: they return `Result<_, String>` so tests can assert on failures without
   `std::process::exit` killing the test binary. Keep that split.
-- `collect_input_files:76` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
+- `collect_input_files:124` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
   regardless of extension; a directory contributes non-recursively the files matching `--ext`.
   Opens every candidate to prove readability.
-- `check_readable:129` — opens the file; the only trustworthy permission check.
-- `check_output_writable:138` — rejects a directory or a missing parent, then opens with
+- `check_readable:177` — opens the file; the only trustworthy permission check.
+- `check_output_writable:256` — rejects a directory or a missing parent, then opens with
   `create` **but not `truncate`**.
-- `get_unique_keys:162` / `get_data:218` — the two passes.
-- `open_input:204`, `read_line:209` — abort helpers that attach the offending path to the message.
-- `write_csv_row:299`, `write_csv_field:314` — RFC 4180 writer.
+- `check_not_an_input:192` — refuses a destination that resolves to one of the inputs. Compares
+  canonical paths, and canonicalizes an existing destination *whole* so a symlink sitting at the
+  output is caught, not just its parent directory.
+- `check_trace_destination:231` — derives the transcript path and proves it writable, all before
+  the first pass.
+- `get_unique_keys:280` / `get_data:336` — the two passes.
+- `open_input:322`, `read_line:327` — abort helpers that attach the offending path to the message.
+- `write_csv_row:417`, `write_csv_field:432` — RFC 4180 writer.
+
+### `src/trace.rs`
+
+- `Run:31` — what one traced run reports; borrowed from `main`, written once, dropped.
+- `summary_path:44` — `out.csv` → `out_summary.txt`. `None` when the path has no file name
+  (`/`, `..`). It appends to the *stem*, so the result can never equal the output itself —
+  which is why no aliasing guard is needed.
+- `write:59` — gathers, then renders. `File::create`, i.e. **truncating**, deliberately unlike
+  `check_output_writable`.
+- `FileRecord:74` / `Transcript:95` — gather-then-render, so `render:143` is pure and testable
+  against a `Vec<u8>` including its failure paths.
+- `Transcript::gather:112` — every hash is taken here, *after* both passes. Hashing first would
+  warm the page cache and flatter the duration the transcript then reports.
+- `hash_file:235` — streams through `HASH_CHUNK` (64 KiB). See invariant 12.
+- `hex:261`, `resolved:275`, `timestamp:284`, `duration:292`, `or_unavailable:304`.
 
 ### `src/custom_structures.rs`
 
@@ -177,12 +231,34 @@ per line despite looking quadratic.
 **9. CSV quoting is mandatory, not cosmetic.** Real values contain commas
 (`FTNTFGTipaddr=10.0.0.1, 10.0.0.2`). Unquoted, they shift every later column on that row.
 
-**10. Validation order matters.** All inputs are proven readable *before* the output file is
+**10. Validation order matters.** All inputs are proven readable *before* any destination is
 touched, and the writability check must not truncate. Otherwise an unreadable input on file 9 of 10
-destroys the user's previous CSV before failing.
+destroys the user's previous CSV before failing. `--trace` extends this: the transcript's
+destination is resolved and proven writable in the same phase, so a bad `-t` destination fails the
+run instead of surfacing once the CSV is already written. Note the consequence — validation now
+*creates* up to two empty files, so a run that dies mid-pass leaves two stray artifacts.
 
 **11. The parser always receives `line.trim_end()`.** Trailing-whitespace handling in the last
 unquoted value depends on this.
+
+**12. Hashing streams through a fixed buffer.** `hash_file` reads through a 64 KiB `Vec` and
+accumulates the byte count as it goes. `fs::read`/`read_to_end` here would make memory scale with
+input size and break the exact guarantee the two-pass design exists to provide. Measured: a
+110 MB / 10-file run peaks at 6.9 MB RSS traced against 6.6 MB untraced.
+
+**13. Two crate APIs that everyone gets wrong here.** Both were verified against docs.rs, and both
+look like bugs if you don't know:
+
+- **`sha2 0.11` / `digest 0.11` provide no `std::io::Write` impl** — removed on purpose, with a
+  separate `digest-io` crate for it. `io::copy(&mut file, &mut hasher)` **does not compile**. The
+  explicit read loop in `hash_file` is not an oversight; do not "simplify" it.
+- **`whoami 2.x` has no `fallible` module.** It existed in 1.x, and every search result still
+  says to use it. In 2.x `whoami::hostname()` and `whoami::username()` return
+  `whoami::Result<String>` directly and are not deprecated.
+
+**14. `{:02x}`, never `{:x}`, when hex-encoding a digest.** A `0x0f` byte renders as `f` under
+`{:x}` and silently shortens the hash. `hex_encoding_pads_single_digit_bytes_with_a_leading_zero`
+pins it, because published test vectors mostly don't.
 
 ## Behavior contracts (chosen by the user; don't change without asking)
 
@@ -192,12 +268,29 @@ unquoted value depends on this.
 - Directory input is **non-recursive**; a subdirectory named `archive.cef` is ignored.
 - A directory with no matching files is an **error**, not an empty CSV.
 - One `-f` applies to every file in a run; there is no per-file auto-detection.
+- The output may not resolve to one of the inputs; `cefust` aborts rather than truncating a log it
+  is about to read. Same for the `-t` transcript's destination.
+- The transcript is named `<output-stem>_summary.txt` and is **overwritten** in full each traced run.
+- A transcript that cannot be written is a **warning on stderr, exit 0** — the conversion itself
+  succeeded, and the exit status goes on meaning that. Do not promote it to `fail()`.
+- The duration in the transcript covers the two passes **only**, so it deliberately does not
+  reconcile with `ended - started`; the gap is the hashing.
 
 ## Testing
 
-57 tests: 31 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte),
-26 in `main.rs` (CSV quoting, path/permission validation, end-to-end conversion for all three
-formats, directory merging).
+83 tests: 31 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte),
+34 in `main.rs` (CSV quoting, path/permission validation, end-to-end conversion for all three
+formats, directory merging, trace destination validation), 18 in `trace.rs` (hashing, the
+transcript's destination, rendering).
+
+Two habits specific to the trace tests:
+
+- **Digests are checked against published vectors** (FIPS 180-4 `abc`, the empty-file digest), and
+  the end-to-end tests recompute the CSV's digest with `Sha256` *directly* rather than calling
+  `hash_file` — checking the transcript against itself would pass whatever it computed.
+- **Never build a test output path as `temp_path("out.csv")`.** That yields
+  `cefust_test_out.csv_<nanos>_<seq>`, whose stem is `cefust_test_out`, so every parallel test
+  derives the *same* `cefust_test_out_summary.txt`. Use `temp_path("out")`.
 
 Regression tests are named after the bug they pin — e.g.
 `an_escaped_equals_does_not_start_a_new_key`, `a_pipe_inside_the_extension_does_not_truncate_the_row`,
@@ -227,17 +320,24 @@ Nothing reads them; they predate the current CLI and can be deleted.
   This was a deliberate choice, not an oversight — see *Behavior contracts*.
 - A trailing unquoted value retains trailing whitespace (unreachable in practice — lines are
   trimmed before parsing).
-- Nothing is committed yet: the working tree is entirely untracked on branch `master`, and the
-  repo has no initial commit. `README.md` and this file are new and uncommitted too.
+- The transcript name is built from the output's *stem*, so anything after the last dot is dropped:
+  `report.2026-08-24` and `report.2026-08-25` share one `report_summary.txt`. Chosen knowingly, in
+  favour of the cleaner name.
+- The binary digest is of the executable file on disk, read after the run — not of the running
+  image, and `current_exe()` may resolve to a moved or replaced file. Worded that way in the
+  transcript on purpose; keep it honest.
+- Branch is `main`, with one commit (`dc19147 Initial commit`); `.gitignore` is untracked.
 - No license file yet.
 
 ## State at handover
 
-Feature-complete for what has been asked so far, and green: 57 tests pass, `cargo fmt --check` is
+Feature-complete for what has been asked so far, and green: 83 tests pass, `cargo fmt --check` is
 clean, and all three build profiles emit zero warnings. The last verification run converted the
-14-line sample to 118 columns × 14 rows, and a 10-file / 102 MB directory to 140,000 rows in ~1 s
-at ~2 MB RSS.
+14-line sample under `-t` and confirmed all three recorded digests against `shasum -a 256`, then
+ran 110 MB / 10 files traced and untraced to check the memory invariant held.
 
-No known bugs are outstanding. The natural next steps, none of them started, are: a license file,
-an initial commit, per-file format auto-detection, and an optional source-file column — the last
-two would both reverse an explicit user decision, so ask first.
+No known bugs are outstanding. Fixed along with `--trace`: `-o` pointing at an input used to
+truncate that input before reading it, silently destroying the log.
+
+Natural next steps, none started: a license file, per-file format auto-detection, and an optional
+source-file column — the last two would both reverse an explicit user decision, so ask first.
