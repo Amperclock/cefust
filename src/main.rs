@@ -83,7 +83,7 @@ fn main() {
     // set of columns
     let extension_keys = get_unique_keys(&inputs, format);
     let mut conversion = clock.elapsed();
-    println!("{:?}", &extension_keys);
+    println!("{:?}", extension_keys);
 
     // Get data and stream it out as CSV
     let clock = Instant::now();
@@ -258,13 +258,14 @@ fn check_output_writable(output: &Path) -> Result<(), String> {
         return Err(format!("output '{}' is a directory", output.display()));
     }
 
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(format!(
-                "output directory '{}' does not exist",
-                parent.display()
-            ));
-        }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "output directory '{}' does not exist",
+            parent.display()
+        ));
     }
 
     std::fs::OpenOptions::new()
@@ -316,7 +317,7 @@ fn get_unique_keys(inputs: &[PathBuf], format: LogFormat) -> Vec<String> {
             }
         }
     }
-    return unique_keys;
+    unique_keys
 }
 
 fn open_input(path: &Path) -> File {
@@ -437,11 +438,11 @@ fn write_csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> {
     writer.write_all(b"\"")?;
     let mut start = 0;
     for (i, _) in field.match_indices('"') {
-        writer.write_all(field[start..i].as_bytes())?;
+        writer.write_all(&field.as_bytes()[start..i])?;
         writer.write_all(b"\"\"")?;
         start = i + 1;
     }
-    writer.write_all(field[start..].as_bytes())?;
+    writer.write_all(&field.as_bytes()[start..])?;
     writer.write_all(b"\"")
 }
 
