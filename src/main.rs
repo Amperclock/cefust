@@ -14,6 +14,10 @@ use custom_structures::ExtensionPairs;
 use custom_structures::LogFormat;
 use custom_structures::ParsedLine;
 
+// Capacity for every reader and writer on the conversion path. std's default is 8 KiB;
+// Deliberately not larger: past this the buffer stops fitting in L2, so the bytes are written to DRAM.
+const IO_BUFFER: usize = 64 * 1024; // 64 KiB
+
 /// Convert CEF logs into a single CSV file.
 #[derive(Parser)]
 // --trace reports the version, so it should be possible to ask for it directly.
@@ -290,7 +294,7 @@ fn get_unique_keys(inputs: &[PathBuf], format: LogFormat) -> Vec<String> {
 
     for path in inputs {
         // Read file line by line
-        let mut reader = BufReader::new(open_input(path));
+        let mut reader = BufReader::with_capacity(IO_BUFFER, open_input(path));
 
         // Parses each line
         loop {
@@ -335,7 +339,8 @@ fn read_line(reader: &mut impl BufRead, line: &mut String, path: &Path) -> usize
 // to disk. Nothing bigger than a single row is ever held in memory, so peak
 // usage is independent of how large, or how many, the inputs are.
 fn get_data(inputs: &[PathBuf], extension_keys: &[String], format: LogFormat, output: &Path) {
-    let mut writer = BufWriter::new(
+    let mut writer = BufWriter::with_capacity(
+        IO_BUFFER,
         File::create(output)
             .unwrap_or_else(|error| fail(format!("cannot write '{}': {error}", output.display()))),
     );
@@ -365,7 +370,7 @@ fn get_data(inputs: &[PathBuf], extension_keys: &[String], format: LogFormat, ou
 
     let mut line = String::new();
     for path in inputs {
-        let mut reader = BufReader::new(open_input(path));
+        let mut reader = BufReader::with_capacity(IO_BUFFER, open_input(path));
 
         loop {
             line.clear(); // scrap the previous content, keep the allocation
