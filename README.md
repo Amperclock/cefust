@@ -9,14 +9,16 @@ column set is only knowable after reading the whole input. `cefust` works that
 out for you and emits one CSV with a consistent header.
 
 > **Note:** this project is vibecoded — written in collaboration with an LLM
-> (Claude Code) rather than hand-typed line by line. It is tested and benchmarked
-> (see below), but read it with that in mind before putting it in a critical path.
+> (Claude Code) rather than hand-typed line by line. It is tested (see below), but
+> read it with that in mind before putting it in a critical path.
 
 ## Features
 
 - Converts a **single file** or **every matching file in a directory** into one CSV
 - Handles the three shapes CEF turns up in: syslog-prefixed, plain CEF, or a bare extension
-- **Constant memory**, whatever the input size — 102 MB of logs converts in ~1 s at ~2 MB RSS
+- **Parallel** across cores, with byte-identical output whatever the thread count
+- **Bounded memory**: inputs are held in memory up to a 1.5 GiB budget, and anything
+  larger streams through windows of that size
 - Spec-correct escaping (`\|` in headers, `\=` `\\` `\n` `\r` in extension values)
 - RFC 4180 CSV quoting, so values containing commas, quotes or newlines survive intact
 - Unquoted multi-word values (`FTNTFGTdstcountry=United States`) parsed correctly
@@ -40,7 +42,8 @@ Usage: cefust [OPTIONS] --input <INPUT>
 Options:
   -i, --input <INPUT>        CEF file, or a directory of them, to convert
   -o, --output <OUTPUT>      Destination CSV [default: output.csv]
-  -v, --verbose              List the resolved input files
+  -v, --verbose              List the resolved input files and the discovered
+                             extension keys
   -f, --format <LOG_FORMAT>  How much CEF envelope wraps each line
                              [default: extension] [possible values: syslog, plain, extension]
   -e, --ext <EXT>            Which files to pick up when --input names a
@@ -121,20 +124,20 @@ on every traced run.
 cefust forensic transcript
 
 [Host]
-hostname:   AmperMBP.local
-username:   amperclock
+hostname:   [REDACTED]
+username:   [REDACTED]
 
 [Program]
 name:       cefust
-version:    1.1.0
+version:    1.2.0
 argv[0]:    ./target/release/cefust
-path:       /Users/amperclock/dev/cefust/target/release/cefust   (resolved)
-size:       1108080 bytes
-sha256:     56557248e72bb887eca7e3e63243723e3a0a5c1637233913fbc9b47dafe4126e
+path:       [REDACTED]/cefust/target/release/cefust   (resolved)
+size:       1266960 bytes
+sha256:     dca0ace90836547ce2656892901cbdd58d97e9a38239fe78bd707dd4c3a2c8d6
             (of the executable file at the path above, read after the run)
 
 [Transcript]
-started:    2026-08-24T12:11:35.875+02:00
+started:    2026-08-29T18:47:06.439+02:00
 
 arguments:
   [0] ./target/release/cefust
@@ -146,11 +149,11 @@ inputs (1):
 
   [1]
       name:       forti_sample.cef
-      path:       /Users/amperclock/dev/cefust/forti_sample.cef   (resolved)
+      path:       [REDACTED]/cefust/forti_sample.cef   (resolved)
       size:       10727 bytes
       sha256:     d4bd4a764469521a8c33f94177145409f75a28f8720b1dca6204f64c58e2edd2
 
-conversion: 0.627 ms   (both passes only; hashing excluded)
+conversion: 0.436 ms   (both passes only; hashing excluded)
 
 output:
       name:       out.csv
@@ -158,8 +161,12 @@ output:
       size:       8177 bytes
       sha256:     4e81ea429b46706dc8608cbf339e30a46d1bb4f62050c62b300fec03c9a3118b
 
-ended:      2026-08-24T12:11:35.880+02:00
+ended:      2026-08-29T18:47:06.444+02:00
 ```
+
+The `[REDACTED]` fields above are this README's doing, not the tool's — a real
+transcript prints the operator's hostname, username and absolute paths verbatim.
+That is the whole point of the file; see the privacy note below.
 
 Every digest is reproducible with a standard tool:
 
@@ -169,35 +176,47 @@ shasum -a 256 forti_sample.cef /tmp/out.csv target/release/cefust
 
 Worth knowing:
 
-- **Cost.** Hashing re-reads every input, plus the output and the binary. On a
-  110 MB / 10-file run that measured ~1.09 s against ~1.01 s untraced, with peak
-  memory going from 6.6 MB to 6.9 MB — the constant-memory guarantee holds, since
-  files are hashed through a fixed 64 KiB buffer rather than read whole. Expect a
-  larger gap when the page cache is cold.
+- **Cost.** Hashing re-reads every input, plus the output and the binary, and
+  unlike the conversion it is single-threaded — so on a large input it can take
+  longer than the conversion it describes. Memory is unaffected: files are hashed
+  through a fixed 64 KiB buffer rather than read whole. Expect a wider gap when the
+  page cache is cold.
 - **The binary digest is of the file on disk**, read after the run — not of the
   running memory image. `argv[0]` is recorded alongside the resolved path, because
   a divergence between the two is itself worth seeing.
 - **The reported duration covers the two conversion passes only**, so it will not
   reconcile with `ended - started`; the difference is the hashing.
-- **Privacy.** The transcript embeds the operator's username and hostname in
-  plaintext, in a file sitting next to a CSV that people forward by email.
+- **Privacy.** The transcript embeds the operator's username and hostname, and the
+  absolute path of every file involved, in plaintext — in a file sitting next to a
+  CSV that people forward by email. There is no redaction option; check before
+  sending one on.
 - If the transcript cannot be written, `cefust` warns on stderr and still exits
   `0` — the conversion itself succeeded, and the exit status keeps meaning that.
 
 ## How the conversion works
 
 A CSV needs its header row written before any data row, but the full set of
-columns isn't known until the last line has been read. Rather than buffer every
-row in memory, `cefust` reads the input **twice**:
+columns isn't known until the last line has been read. So the conversion runs in
+two phases, with a hard barrier between them:
 
 1. **Discover columns.** Scan every line of every input, collecting the union of
    extension keys in first-seen order.
-2. **Stream rows.** Re-read the inputs and write each line straight to disk as one
-   CSV row, slotting values into their column and leaving missing keys empty.
+2. **Stream rows.** Write each line out as one CSV row, slotting values into their
+   column and leaving missing keys empty.
 
-The cost is a second sequential read; the payoff is that peak memory depends only
-on the longest single line and the number of distinct columns — never on the file
-size.
+Inputs are read in **windows**. When everything fits inside the 1.5 GiB budget —
+the usual case — the bytes stay in memory between the phases, so the second phase
+re-parses from RAM and the files are read from disk only once. Above the budget,
+each phase streams budget-sized windows in turn, cut at line boundaries, and the
+inputs are read twice. Peak memory is therefore bounded by the budget rather than
+by the input.
+
+Within a window, the work is split at line boundaries into chunks that worker
+threads process in parallel — one per core by default. The output does not depend
+on how many threads ran: per-chunk key lists are merged in chunk order, which
+reproduces the single-threaded first-seen order exactly, and rendered chunks are
+written in chunk order. Any thread count, and either mode, produces byte-identical
+CSV.
 
 Parsing happens in two layers. First the envelope is peeled off: the syslog prefix,
 then the seven pipe-separated CEF header fields (splitting only on *unescaped*
@@ -220,11 +239,13 @@ that whitespace ended the value; otherwise it belongs to the value. An escaped
 `\=` is skipped during the peek, so a URL inside a message can't fabricate a
 column.
 
-Scanning is done over raw bytes rather than `char`s. Every CEF delimiter is ASCII,
-and a UTF-8 multibyte sequence never contains an ASCII byte, so byte offsets always
-land on character boundaries — multibyte values pass through untouched. Keys and
-values are returned as slices borrowed from the read buffer, so a line that needs
-no unescaping is parsed with **zero allocations**.
+Scanning is done over raw bytes rather than `char`s, eight at a time: each hunt for
+a delimiter tests a whole 64-bit word with the usual zero-in-a-word bit tricks and
+only falls back to single bytes for the tail. Every CEF delimiter is ASCII, and a
+UTF-8 multibyte sequence never contains an ASCII byte, so byte offsets always land
+on character boundaries — multibyte values pass through untouched. Keys and values
+are returned as slices borrowed from the read buffer, so a line that needs no
+unescaping is parsed with **zero allocations**.
 
 ## Tests
 
@@ -232,15 +253,21 @@ no unescaping is parsed with **zero allocations**.
 cargo test
 ```
 
-83 unit tests covering the parser internals (escaping, header splitting, the
-tokenizer's ambiguity handling, malformed input), CSV quoting, path and permission
-validation, end-to-end conversion for all three formats, and the trace transcript
-(digests against published SHA-256 vectors, destination validation, and the
-recorded hashes checked against an independent computation).
+99 unit tests covering the parser internals (escaping, header splitting, the
+tokenizer's ambiguity handling, the word-at-a-time scans against a naive one,
+malformed input), the pipeline (window boundaries, lines longer than a window,
+thread-count determinism, CSV quoting), path and permission validation, end-to-end
+conversion for all three formats, and the trace transcript (digests against
+published SHA-256 vectors, destination validation, and the recorded hashes checked
+against an independent computation).
+
+The end-to-end tests include a golden digest: converting `forti_sample.cef` must
+produce the exact SHA-256 the sample transcript above records, so no optimization
+can quietly move an output byte.
 
 ## Status
 
-`1.1.0`. Current limitations:
+`1.2.0`. Current limitations:
 
 - `--format` applies to a whole run; a directory mixing syslog-prefixed and plain
   CEF needs two passes with different flags
@@ -249,10 +276,14 @@ recorded hashes checked against an independent computation).
   practice, since lines are trimmed before parsing)
 - The transcript name drops whatever follows the last dot in the output name, so
   `report.2026-08-24` and `report.2026-08-25` would share one `report_summary.txt`
+- The memory budget is a compile-time constant, not a flag
+- A single line longer than the budget is still read whole; the budget is a soft
+  cap, not a hard one
 
 ## Changelog
 
 | Version | Date | Change |
 | --- | --- | --- |
+| `1.2.0` | 2026-08-29 | Substantially faster: the inputs are now read in windows and converted in parallel across cores, with a 1.5 GiB memory budget replacing the old constant-memory streaming. Output is byte-identical to `1.1.0`, whatever the thread count. `-v` now also gates the discovered-key list, which used to print unconditionally. |
 | `1.1.0` | 2026-08-24 | Add `--trace`, writing a chain-of-custody transcript beside the CSV that records the operator, the binary, and a SHA-256 for every file read and written; refuse an output that resolves to one of the inputs. |
 | `0.1.0` | 2026-08-24 | Initial release: CEF-to-CSV conversion for syslog, plain and bare-extension inputs, single file or directory, in constant memory. |

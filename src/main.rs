@@ -1,7 +1,5 @@
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -9,14 +7,9 @@ use chrono::Local;
 use clap::Parser;
 
 mod custom_structures;
+mod pipeline;
 mod trace;
-use custom_structures::ExtensionPairs;
 use custom_structures::LogFormat;
-use custom_structures::ParsedLine;
-
-// Capacity for every reader and writer on the conversion path. std's default is 8 KiB;
-// Deliberately not larger: past this the buffer stops fitting in L2, so the bytes are written to DRAM.
-const IO_BUFFER: usize = 64 * 1024; // 64 KiB
 
 /// Convert CEF logs into a single CSV file.
 #[derive(Parser)]
@@ -30,7 +23,7 @@ struct Args {
     /// Destination CSV
     #[arg(short = 'o', long = "output", default_value = "output.csv")]
     output: PathBuf,
-    /// List the resolved input files
+    /// List the resolved input files and the discovered extension keys
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
     /// How much CEF envelope wraps each line
@@ -81,17 +74,24 @@ fn main() {
 
     // Timed in two segments so the debug print between them stays out of the
     // figure: what --trace reports is the conversion, not the terminal.
+    let mut converter = pipeline::Conversion::new(&inputs, format);
     let clock = Instant::now();
 
-    // Get unique keys, across every input, so the single CSV has one stable
-    // set of columns
-    let extension_keys = get_unique_keys(&inputs, format);
+    // Phase A: the union of extension keys across every input, so the single
+    // CSV has one stable set of columns.
+    let extension_keys = converter
+        .discover_keys()
+        .unwrap_or_else(|error| fail(error));
     let mut conversion = clock.elapsed();
-    println!("{:?}", extension_keys);
+    if args.verbose {
+        println!("{:?}", extension_keys);
+    }
 
-    // Get data and stream it out as CSV
+    // Phase B: render every row and stream the CSV out.
     let clock = Instant::now();
-    get_data(&inputs, &extension_keys, format, &args.output);
+    converter
+        .write_csv(&extension_keys, &args.output)
+        .unwrap_or_else(|error| fail(error));
     conversion += clock.elapsed();
 
     if let Some(dest) = trace_dest {
@@ -280,177 +280,6 @@ fn check_output_writable(output: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot write '{}': {error}", output.display()))
 }
 
-// First pass over every input: the union of all extension keys, in first-seen
-// order, which becomes the column layout of the one CSV.
-fn get_unique_keys(inputs: &[PathBuf], format: LogFormat) -> Vec<String> {
-    // Create the vector to store the unique values, in first-seen order so the
-    // CSV column order stays stable. `seen` only exists to make the membership
-    // test O(1) instead of a linear scan over `unique_keys`.
-    let mut unique_keys: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    // One buffer for the whole run, reused across files as well as lines
-    let mut line = String::new();
-
-    for path in inputs {
-        // Read file line by line
-        let mut reader = BufReader::with_capacity(IO_BUFFER, open_input(path));
-
-        // Parses each line
-        loop {
-            line.clear(); // scrap the previous content, keep the allocation
-            let bytes_read = read_line(&mut reader, &mut line, path);
-            if bytes_read == 0 {
-                break; // EOF
-            }
-
-            // Peel off whatever envelope the chosen format puts around the
-            // extension (syslog prefix, CEF header, or nothing at all).
-            let parsed = match ParsedLine::parse(line.trim_end(), format) {
-                Some(parsed) => parsed,
-                None => continue, // not a well-formed line for this format, skip it
-            };
-
-            // Add the new extension keys to the list. `key` borrows from `line`,
-            // so nothing is allocated until a genuinely new key shows up.
-            for (key, _value) in ExtensionPairs::new(parsed.extension()) {
-                if !seen.contains(key) {
-                    seen.insert(key.to_string());
-                    unique_keys.push(key.to_string());
-                }
-            }
-        }
-    }
-    unique_keys
-}
-
-fn open_input(path: &Path) -> File {
-    File::open(path)
-        .unwrap_or_else(|error| fail(format!("cannot read '{}': {error}", path.display())))
-}
-
-fn read_line(reader: &mut impl BufRead, line: &mut String, path: &Path) -> usize {
-    reader
-        .read_line(line)
-        .unwrap_or_else(|error| fail(format!("failed reading '{}': {error}", path.display())))
-}
-
-// Second pass: re-reads every input and writes one CSV row per line straight
-// to disk. Nothing bigger than a single row is ever held in memory, so peak
-// usage is independent of how large, or how many, the inputs are.
-fn get_data(inputs: &[PathBuf], extension_keys: &[String], format: LogFormat, output: &Path) {
-    let mut writer = BufWriter::with_capacity(
-        IO_BUFFER,
-        File::create(output)
-            .unwrap_or_else(|error| fail(format!("cannot write '{}': {error}", output.display()))),
-    );
-
-    // Column layout is fixed up front, so a key only needs looking up once to
-    // know which cell it belongs in.
-    let column_index: HashMap<&str, usize> = extension_keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| (key.as_str(), i))
-        .collect();
-
-    // Reused across every line: the cells keep their allocations, so after the
-    // first few rows this loop stops allocating entirely.
-    let mut row: Vec<String> = vec![String::new(); extension_keys.len()];
-
-    // The syslog/CEF header columns come first, then one column per extension key.
-    let header_columns = format.header_columns();
-    write_csv_row(
-        &mut writer,
-        header_columns
-            .iter()
-            .copied()
-            .chain(extension_keys.iter().map(|k| k.as_str())),
-    )
-    .expect("failed to write the CSV header");
-
-    let mut line = String::new();
-    for path in inputs {
-        let mut reader = BufReader::with_capacity(IO_BUFFER, open_input(path));
-
-        loop {
-            line.clear(); // scrap the previous content, keep the allocation
-            let bytes_read = read_line(&mut reader, &mut line, path);
-            if bytes_read == 0 {
-                break; // EOF
-            }
-
-            // Parses each line into its envelope and extension
-            let parsed = match ParsedLine::parse(line.trim_end(), format) {
-                Some(parsed) => parsed,
-                None => continue, // not a well-formed line for this format, skip it
-            };
-
-            // Header cells live on the stack and borrow straight from `line`.
-            let mut header_cells = [""; ParsedLine::MAX_HEADER_FIELDS];
-            let header_len = parsed.fill_header_fields(&mut header_cells);
-
-            // Blank out the previous row, keeping every cell's buffer
-            for cell in row.iter_mut() {
-                cell.clear();
-            }
-
-            // Drops each extension value into its column
-            for (key, value) in ExtensionPairs::new(parsed.extension()) {
-                if let Some(&i) = column_index.get(key) {
-                    // A key can legitimately show up twice on one line (duser=
-                    // in the Fortinet emailfilter events), so the last one wins.
-                    row[i].clear();
-                    row[i].push_str(&value);
-                }
-            }
-
-            write_csv_row(
-                &mut writer,
-                header_cells[..header_len]
-                    .iter()
-                    .copied()
-                    .chain(row.iter().map(|c| c.as_str())),
-            )
-            .expect("failed to write a CSV row");
-        }
-    }
-
-    // BufWriter swallows write errors on drop, so flush explicitly to catch a
-    // full disk instead of silently truncating the output.
-    writer.flush().expect("failed to flush the output file");
-}
-
-fn write_csv_row<'a>(
-    writer: &mut impl Write,
-    fields: impl Iterator<Item = &'a str>,
-) -> io::Result<()> {
-    for (i, field) in fields.enumerate() {
-        if i > 0 {
-            writer.write_all(b",")?;
-        }
-        write_csv_field(writer, field)?;
-    }
-    writer.write_all(b"\n")
-}
-
-// RFC 4180: a field only needs quoting if it contains a separator, a quote or a
-// newline, and an embedded quote is escaped by doubling it.
-fn write_csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> {
-    if !field.contains([',', '"', '\n', '\r']) {
-        return writer.write_all(field.as_bytes());
-    }
-
-    writer.write_all(b"\"")?;
-    let mut start = 0;
-    for (i, _) in field.match_indices('"') {
-        writer.write_all(&field.as_bytes()[start..i])?;
-        writer.write_all(b"\"\"")?;
-        start = i + 1;
-    }
-    writer.write_all(&field.as_bytes()[start..])?;
-    writer.write_all(b"\"")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,18 +300,6 @@ mod tests {
         path
     }
 
-    fn csv_field(value: &str) -> String {
-        let mut out = Vec::new();
-        write_csv_field(&mut out, value).unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
-    fn csv_row<'a>(fields: impl Iterator<Item = &'a str>) -> String {
-        let mut out = Vec::new();
-        write_csv_row(&mut out, fields).unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
     // Runs the whole pipeline over `contents` and returns the CSV it produced.
     fn convert(contents: &str, format: LogFormat) -> String {
         let input = temp_path("in");
@@ -500,8 +317,9 @@ mod tests {
         let inputs = collect_input_files(input, ext).unwrap();
 
         check_output_writable(&output).unwrap();
-        let extension_keys = get_unique_keys(&inputs, format);
-        get_data(&inputs, &extension_keys, format, &output);
+        let mut converter = pipeline::Conversion::new(&inputs, format);
+        let extension_keys = converter.discover_keys().unwrap();
+        converter.write_csv(&extension_keys, &output).unwrap();
 
         let csv = std::fs::read_to_string(&output).unwrap();
         let _ = std::fs::remove_file(&output);
@@ -519,8 +337,9 @@ mod tests {
         let dest = check_trace_destination(&inputs, &output).unwrap();
 
         let clock = Instant::now();
-        let extension_keys = get_unique_keys(&inputs, format);
-        get_data(&inputs, &extension_keys, format, &output);
+        let mut converter = pipeline::Conversion::new(&inputs, format);
+        let extension_keys = converter.discover_keys().unwrap();
+        converter.write_csv(&extension_keys, &output).unwrap();
 
         let run = trace::Run {
             argv: &[OsString::from("cefust")],
@@ -556,30 +375,6 @@ mod tests {
             std::fs::write(dir.join(name), contents).unwrap();
         }
         dir
-    }
-
-    // ---------- CSV writing ----------
-
-    #[test]
-    fn csv_fields_are_quoted_only_when_they_need_it() {
-        assert_eq!(csv_field("plain"), "plain");
-        assert_eq!(csv_field(""), "");
-        assert_eq!(csv_field("a,b"), "\"a,b\"");
-        assert_eq!(csv_field("line1\nline2"), "\"line1\nline2\"");
-        assert_eq!(csv_field("line1\rline2"), "\"line1\rline2\"");
-    }
-
-    #[test]
-    fn csv_fields_double_their_embedded_quotes() {
-        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(csv_field("\""), "\"\"\"\"");
-    }
-
-    #[test]
-    fn csv_rows_are_comma_separated_and_newline_terminated() {
-        assert_eq!(csv_row(["a", "b", "c"].into_iter()), "a,b,c\n");
-        assert_eq!(csv_row(["a,b", "c"].into_iter()), "\"a,b\",c\n");
-        assert_eq!(csv_row(std::iter::empty::<&str>()), "\n");
     }
 
     // ---------- end to end ----------
@@ -680,6 +475,24 @@ mod tests {
     fn an_empty_input_still_produces_a_header() {
         let csv = convert("", LogFormat::Extension);
         assert_eq!(csv, "\n");
+    }
+
+    #[test]
+    fn the_sample_conversion_matches_its_recorded_digest() {
+        // The digest pinned here is the one the README's sample transcript
+        // records; a pipeline change must not move a single output byte.
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("forti_sample.cef");
+        let csv = convert_path(&sample, "cef", LogFormat::Syslog);
+
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(csv.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "4e81ea429b46706dc8608cbf339e30a46d1bb4f62050c62b300fec03c9a3118b"
+        );
     }
 
     // ---------- input resolution ----------

@@ -22,6 +22,11 @@ Four, and the feature sets are deliberate — do not "tidy" them:
 `chrono`'s `default-features = false` keeps `wasm-bindgen` and `js-sys` out of the tree; restoring
 the defaults pulls both in for nothing. `clock` is what provides `Local`.
 
+Parallelism is `std::thread::scope` from std, deliberately not `rayon`: the pool this needs is a
+shared counter and a channel, and the four-dependency story is worth more than the twenty lines
+it would save. Same reasoning for the hand-rolled FxHash in `pipeline.rs` and the SWAR scans in
+`custom_structures.rs` — `rustc-hash` and `memchr` would each be a fifth crate for a page of code.
+
 Binary-only crate — there is no lib target, so **`cargo test --lib` fails**. Unit tests live in
 `#[cfg(test)] mod tests` blocks inside each source file, which is deliberate: most of the parsing
 logic is private and only reachable from the same module.
@@ -30,7 +35,7 @@ logic is private and only reachable from the same module.
 
 ```bash
 cargo build --release          # binary at target/release/cefust
-cargo test                     # 83 unit tests
+cargo test                     # 99 unit tests
 cargo test unescape            # run tests matching a substring
 cargo test -- --nocapture      # see println! output from tests
 cargo fmt && cargo fmt --check  # repo is rustfmt-clean; keep it that way
@@ -54,59 +59,86 @@ cargo run --release -- -i forti_sample.cef -o /tmp/out.csv -f syslog -t   # + tr
 | `-o`, `--output` | `output.csv` | One CSV, however many inputs there are |
 | `-f`, `--format` | `extension` | `syslog` / `plain` / `extension`; a clap `ValueEnum`, so a bad value is rejected with the valid list rather than silently defaulting |
 | `-e`, `--ext` | `cef` | Directory input only; a leading dot is tolerated |
-| `-v`, `--verbose` | off | Lists the resolved input files, nothing more |
+| `-v`, `--verbose` | off | Lists the resolved input files and the discovered extension keys |
 | `-t`, `--trace` | off | Writes `<output-stem>_summary.txt` beside the CSV; see *The trace transcript* |
 | `-V`, `--version` | — | Added with `-t`, since the transcript reports a version |
 
-Help text comes from `///` doc comments on `Args` (`main.rs:22`), and `README.md` reproduces the
+Help text comes from `///` doc comments on `Args` (`main.rs:19`), and `README.md` reproduces the
 `--help` block verbatim. Change one, change the other — nothing enforces it.
 
 Version lives in `Cargo.toml` only; `--version` and the transcript both read `CARGO_PKG_VERSION`.
 Two places do hard-code it and need updating by hand on a bump: the sample transcript and the
 Status heading in `README.md`. Every version bump also gets a one-line row in the README's
-**Changelog** table — newest first, with the date.
+**Changelog** table — newest first, with the date. Keep the sample transcript internally
+coherent while you are there: its `version:` line and its `started:`/`ended:` timestamps should
+look like they came from the same run.
+
+**`README.md` carries no performance numbers.** No timings, no RSS figures, no multipliers — a
+user-facing document should not go stale the moment someone runs the tool on different hardware,
+and a benchmark reprinted without its method invites exactly that. State performance
+qualitatively there ("parallel across cores", "substantially faster") and let *this* file hold
+the measurements, which it can, because it also holds the corpora and the method. Two things in
+the README look like numbers and are not, so leave them alone: the **1.5 GiB budget**, which is a
+design constant a user needs in order to predict memory, and the `conversion:` line inside the
+sample transcript, which illustrates the tool's own output format.
 
 ## Architecture
 
-Three source files. The rule that matters is the purity split, not the file count:
+Four source files. The rule that matters is the purity split, not the file count:
 
 | File | Role |
 | --- | --- |
-| `src/main.rs` | CLI, path resolution and validation, the two passes, CSV writing. |
+| `src/main.rs` | CLI, path resolution and validation. Owns no conversion logic. |
+| `src/pipeline.rs` | The conversion: window reading, chunking, the thread pool, row rendering, CSV writing. |
 | `src/custom_structures.rs` | All parsing. Pure functions over `&str`; performs no I/O and knows nothing about files. |
 | `src/trace.rs` | Everything `--trace` writes: hashing, host/program lookup, the transcript. Unreachable without `-t`. |
 
-`trace.rs` was split out rather than folded into `main.rs` to keep the conversion path readable;
-the invariant to preserve is that **`custom_structures.rs` never gains I/O**.
+`trace.rs` and `pipeline.rs` were split out rather than folded into `main.rs` to keep the
+conversion path readable; the invariant to preserve is that **`custom_structures.rs` never gains
+I/O**. `main.rs` is now validation and wiring only — the passes live behind `Conversion`.
 
 Everything else at the root is documentation or fixtures: `README.md` (user-facing), this file,
 `forti_sample.cef` (the fixture), and two scratch leftovers noted under *Reference data*.
 
-### The two-pass design
+### The two-phase design
 
 A CSV header must be written before any data row, but the full column set is only known after
-reading the last line — a device can emit a new key anywhere in the input. The alternative
-(buffering every row) costs memory proportional to input size, so the code reads the inputs
-**twice** instead:
+reading the last line — a device can emit a new key anywhere in the input. So the conversion is
+two phases separated by a hard barrier, and **that barrier is not negotiable**: phase A finishes
+over every input before phase B writes a byte.
 
-1. `get_unique_keys` (`main.rs:280`) — scans every line of every input, accumulating the union of
-   extension keys in first-seen order. That ordering becomes the column layout.
-2. `get_data` (`main.rs:336`) — reopens the inputs, writes the header, then streams one CSV row
-   per line straight to a `BufWriter`.
+1. `Conversion::discover_keys` (`pipeline.rs:111`) — scans every line of every input, accumulating
+   the union of extension keys in first-seen order. That ordering becomes the column layout.
+2. `Conversion::write_csv` (`pipeline.rs:148`) — writes the header, then one CSV row per line.
 
-Peak memory therefore depends only on the longest single line and the number of distinct columns,
-never on input size. Benchmark to preserve, **without `-t`**: **102 MB in → 63 MB CSV out, ~1 s,
-~2 MB peak RSS**. A change that makes memory scale with input size is a regression, not an
-optimization.
+What changed in 1.2.0 is the unit of work, not the phase structure. Inputs are read in **window
+groups**: as many whole files as fit `MEMORY_BUDGET`, or budget-sized runs of lines for a file
+larger than the budget on its own. Two modes fall out of that:
 
-`-t` adds a third full read of every input plus the output and the binary. Measured on one sitting
-(110 MB, 10 files, warm cache): **1.09 s / 6.9 MB traced against 1.01 s / 6.6 MB untraced**. Take
-the two absolute RSS figures as a pair — they were measured together with `/usr/bin/time -l`, which
-reads higher than whatever produced the ~2 MB figure above; the delta is the number that matters.
-Expect a wider time gap on a cold page cache.
+- **Retained** — the whole input fit in one group, so phase A hands its bytes to phase B. Each
+  file is read from disk **once**; phase B re-parses from memory. This is the common case.
+- **Windowed** — the input exceeded the budget, so each phase streams groups in turn and the
+  files are read twice, as before. Peak memory stays capped by the budget.
 
-Both passes reopen each file by path. An earlier single-file version used `seek(0)` to rewind one
-shared handle; that was removed when directory input landed.
+Within a group, work is cut at line boundaries into chunks that worker threads pull from a shared
+counter (`available_parallelism` threads by default).
+
+Benchmarks to preserve, warm cache, M2 Pro (6P+4E), **without `-t`**:
+
+| input | time | peak RSS |
+| --- | --- | --- |
+| 110 MB → 68 MB CSV | ~0.08 s | ~145 MB |
+| 110 MB, ~500 extra columns | ~0.11 s | ~178 MB |
+| 1.5 GB → 946 MB CSV (retained) | ~1.2 s | ~1.53 GB |
+| 1.65 GB (windowed) | ~1.75 s | ~1.66 GB |
+
+The memory contract is now **bounded**, not constant: peak ≈ min(total input, `MEMORY_BUDGET`)
+plus the in-flight rendered buffers. A change that pushes peak past ~1.7 GB on any input, or that
+makes the *windowed* mode scale with input size, is a regression.
+
+`-t` adds a full read of every input plus the output and the binary, single-threaded, so it is a
+much larger relative cost than it used to be: **110 MB traced measured 0.22 s / 161 MB against
+0.08 s / 145 MB untraced**. Expect a wider gap on a cold page cache.
 
 ### Parsing layers
 
@@ -127,25 +159,48 @@ Lines that don't match are skipped, not fatal.
 
 ### `src/main.rs`
 
-- `main:45` — capture argv, resolve inputs, validate every destination, run both passes, then
+- `main:42` — capture argv, resolve inputs, validate every destination, run both phases, then
   write the transcript if `-t` was given.
-- `fail:112` — prints `error: …` and exits 1. Deliberately **not** called from the validation
+- `fail:116` — prints `error: …` and exits 1. Deliberately **not** called from the validation
   functions: they return `Result<_, String>` so tests can assert on failures without
   `std::process::exit` killing the test binary. Keep that split.
-- `collect_input_files:124` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
+- `collect_input_files:128` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
   regardless of extension; a directory contributes non-recursively the files matching `--ext`.
   Opens every candidate to prove readability.
-- `check_readable:177` — opens the file; the only trustworthy permission check.
-- `check_output_writable:256` — rejects a directory or a missing parent, then opens with
+- `check_readable:181` — opens the file; the only trustworthy permission check.
+- `check_output_writable:260` — rejects a directory or a missing parent, then opens with
   `create` **but not `truncate`**.
-- `check_not_an_input:192` — refuses a destination that resolves to one of the inputs. Compares
+- `check_not_an_input:196` — refuses a destination that resolves to one of the inputs. Compares
   canonical paths, and canonicalizes an existing destination *whole* so a symlink sitting at the
   output is caught, not just its parent directory.
-- `check_trace_destination:231` — derives the transcript path and proves it writable, all before
-  the first pass.
-- `get_unique_keys:280` / `get_data:336` — the two passes.
-- `open_input:322`, `read_line:327` — abort helpers that attach the offending path to the message.
-- `write_csv_row:417`, `write_csv_field:432` — RFC 4180 writer.
+- `check_trace_destination:235` — derives the transcript path and proves it writable, all before
+  the first phase.
+
+### `src/pipeline.rs`
+
+- `Conversion:53` — one conversion. `new:95` reads `available_parallelism`; `budget`, `threads`
+  and `chunk_target` are private knobs the tests pin to force windowing and multi-chunk runs on
+  tiny inputs. Nothing on the CLI reaches them.
+- `discover_keys:111` / `write_csv:148` — the two phases. `write_csv` consumes `retained` if
+  `discover_keys` left it there, and otherwise re-reads.
+- `Segment:69` — one run of complete lines from one input, still **raw bytes**. Validation is
+  deliberately not done here; see invariant 3.
+- `Chunk:77` / `chunk_text:85` — one work unit and its UTF-8 check, which runs inside the worker.
+- `GroupReader:268` / `next_group:300` — window groups. `has_more:296` is conservative on
+  purpose: a false "more" only costs the retained fast path, never correctness.
+- `read_window:375` — reads a window, trims to the last newline, carries the partial tail into
+  the next one. Its second return value is *file exhausted*, **not** *read hit EOF* — see
+  invariant 14.
+- `read_up_to:420` — `reserve_exact` before the read is load-bearing; see invariant 13.
+- `chunks_of:444` — cuts a group at line boundaries, in input order.
+- `complete_lines:475` — the lines of a chunk, matching what the old `read_line` loop produced.
+- `scan_group_keys:505` / `chunk_keys:543` — phase A workers. Results are indexed so the caller
+  merges in chunk order.
+- `Renderer:584` / `render_chunk:607` — phase B worker state, reused across chunks. `Source:569`
+  and `Cell:575` are the generation-stamped row slots (invariant 8).
+- `render_group:202` — spawns the workers, drains the channel, reorders by chunk index.
+- `FxHasher:692` — the hand-rolled hasher; see invariant 12.
+- `write_csv_row:736`, `needs_quoting:752`, `write_csv_field:763` — RFC 4180 writer.
 
 ### `src/trace.rs`
 
@@ -172,34 +227,57 @@ Lines that don't match are skipped, not fatal.
   `fill_header_fields:142`, `MAX_HEADER_FIELDS:121`.
 - `split_header_fields:169` — splits at the first seven *unescaped* pipes into a stack array.
 - `next_token:196` — byte range of the next whitespace-delimited token.
-- `ExtensionPairs:221` / `new:228` — the tokenizer; `Iterator::next:240` holds the real work.
-  Fields are private on purpose: `new` is the only way to build one, so the cursor can't be
-  desynchronised from the line it points into.
-- `find_next_key_start:317` — the one-token lookahead (see below).
-- `unescape:345`, `unescape_header:380` — escape resolution, borrowing when there's nothing to undo.
+- `ExtensionPairs:228` / `new:235` — the tokenizer. Fields are private on purpose: `new` is the
+  only way to build one, so the cursor can't be desynchronised from the line it points into.
+- `RawPair:248` / `next_raw:260` — the real work. Yields the value **unresolved**, with `escaped`
+  flagging whether a backslash is present. `Iterator::next:355` is a thin wrapper that turns that
+  into a `Cow`; the pipeline calls `next_raw` directly. `append_unescaped_value:381` is the
+  scratch-buffer path (invariant 1).
+- `find_next_key_start:395` — the one-token lookahead (see below).
+- `find_stop:466` — the SWAR scan every hot loop rides on, with `eq_lanes:451`,
+  `below_space_lanes:458`, and the two composite stop sets `value_stop_lanes:492` /
+  `key_stop_lanes:504`. See invariant 3.
+- `unescape:517`, `unescape_into:527`, `unescape_header:556` — escape resolution, borrowing when
+  there's nothing to undo.
 
 ## Invariants and traps
 
 These are load-bearing. Each was arrived at by fixing a real bug or a measured regression.
 
-**1. Nothing allocates on the happy path.** `ExtensionPairs` yields `(&str, Cow<'a, str>)` borrowed
-from the caller's line buffer; `unescape` returns `Cow::Borrowed` unless the value actually contains
-a backslash. Converting these to `String` for readability would reintroduce millions of allocations.
+**1. Nothing allocates per value on the happy path.** `next_raw` yields borrowed `&str` halves and
+a flag; the renderer either points a cell straight at the chunk or appends into one reusable
+scratch `String`. `ExtensionPairs`'s `Iterator` impl still hands out a `Cow` for external callers,
+but the pipeline must not use it — a `Cow::Owned` per escaped value is an allocation per value.
 
-**2. Never collect `ExtensionPairs` results into a buffer that outlives the line.** Both passes
-reuse one `String` and call `line.clear()` each iteration. Anything holding `&str` into that buffer
-must be consumed within the same iteration. This is why the tokenizer is an `Iterator` rather than a
-function returning `Vec` — the borrow checker rejecting a reused `Vec` here is the design working,
-not an obstacle to route around.
+**2. Row cells are spans, not owned `String`s.** `Source::Chunk` stores byte offsets into the
+chunk, `Source::Scratch` offsets into the line's scratch buffer. Offsets and not borrows because
+the scratch keeps growing while earlier cells already point into it — a `&str` there would be
+invalidated by the next `push_str`. Turning these back into `String` cells reintroduces a copy per
+cell per row.
 
-**3. Scanning is over `&[u8]`, never `chars()`.** Every CEF delimiter (`=`, `"`, `\`, `|`,
-whitespace) is ASCII, and UTF-8 continuation bytes are all ≥ 0x80, so an ASCII byte can never occur
-inside a multibyte sequence — byte offsets at delimiters are always valid char boundaries. A
-`chars().collect::<Vec<char>>()` version was ~3.6× slower and allocated 4 bytes per character.
+**3. Scanning is over `&[u8]`, eight bytes at a time, never `chars()`.** Every CEF delimiter (`=`,
+`"`, `\`, `|`, whitespace) is ASCII, and UTF-8 continuation bytes are all ≥ 0x80, so an ASCII byte
+can never occur inside a multibyte sequence — byte offsets at delimiters are always valid char
+boundaries. `find_stop` tests a whole `u64` per iteration with the zero-in-a-word trick. Two
+things about it that look like bugs and are not:
+
+- **The masks over-approximate.** Borrow propagation can light lanes *above* a genuinely matching
+  lane, and the `< 0x21` class covers control bytes that are not whitespace. Only the **lowest**
+  set lane is ever used, and every caller re-checks the exact class at the byte `find_stop`
+  returned, continuing the scan on a false stop. Both halves are load-bearing; dropping either
+  breaks values containing control bytes.
+- **`is_stop` must agree with `lanes`** (or be its byte-wise over-approximation). The two run on
+  different parts of the same buffer — words, then the sub-word tail — so a disagreement produces
+  a split that depends on the input's length. `find_stop_agrees_with_a_naive_scan_at_every_offset`
+  pins every stop set against a naive scan at every offset, over buffers planting delimiters and
+  their borrow-triggering neighbours at each lane position.
+
+A `chars().collect::<Vec<char>>()` version was ~3.6× slower and allocated 4 bytes per character.
 
 **4. Key dedup tests the borrowed `&str` before allocating.** `HashSet<String>::contains` accepts
-`&str` via `Borrow`, so `to_string()` runs only for genuinely new keys. Reverting to
-`Vec::contains(&key)` forces an allocation per key per line.
+`&str` via `Borrow`, so `to_string()` runs only for genuinely new keys. Per chunk the set holds
+`&str` outright, so a repeated key allocates nothing at all; only the cross-chunk merge in
+`discover_keys` pays a `String`, once per genuinely new key.
 
 **5. `header_columns()` and `fill_header_fields()` must stay in lockstep**, and
 `MAX_HEADER_FIELDS` must be ≥ the longest `header_columns()`. A mismatch silently shifts every
@@ -226,7 +304,11 @@ from inventing a phantom `world\` column. Each token is scanned at most twice, s
 per line despite looking quadratic.
 
 **8. Duplicate keys on one line: last wins.** Real Fortinet emailfilter events carry `duser=` twice.
-`get_data` clears the cell before writing, so the values don't concatenate.
+Each write replaces the cell's whole `Source`, so the values can't concatenate. Cells are **not**
+cleared between rows — a cell counts as set only when its `generation` stamp matches the
+renderer's, which is what keeps a 500-column layout from wiping 500 cells per row. Anything that
+reads a cell must check the stamp; `stale_cells_from_an_earlier_row_never_leak_into_a_later_one`
+pins it.
 
 **9. CSV quoting is mandatory, not cosmetic.** Real values contain commas
 (`FTNTFGTipaddr=10.0.0.1, 10.0.0.2`). Unquoted, they shift every later column on that row.
@@ -242,11 +324,41 @@ run instead of surfacing once the CSV is already written. Note the consequence �
 unquoted value depends on this.
 
 **12. Hashing streams through a fixed buffer.** `hash_file` reads through a 64 KiB `Vec` and
-accumulates the byte count as it goes. `fs::read`/`read_to_end` here would make memory scale with
-input size and break the exact guarantee the two-pass design exists to provide. Measured: a
-110 MB / 10-file run peaks at 6.9 MB RSS traced against 6.6 MB untraced.
+accumulates the byte count as it goes. `fs::read`/`read_to_end` here would add the whole file to a
+peak that already holds the retained input. Measured: 110 MB traced peaks at 161 MB against
+145 MB untraced — the delta is the trace machinery, not the file.
 
-**13. Two crate APIs that everyone gets wrong here.** Both were verified against docs.rs, and both
+**13. `reserve_exact` before each window read.** `read_to_end` doubles its buffer as it fills, and
+the final doubling holds the old allocation and the new one at once — at window scale that peaked
+at **3.2 GB for a 1.5 GiB budget**, twice what the budget promises. Reserving the exact window up
+front means it fills without reallocating. A file shorter than the window leaves the excess as
+untouched, and therefore non-resident, capacity.
+
+**14. `read_window`'s second return value is "file exhausted", not "the read hit EOF".** A read can
+reach EOF with whole lines still sitting in the carry. Returning EOF there drops that final window
+along with the handle, silently losing the tail of every file whose last read came up short —
+which is most of them. The distinction is `eof && carry.is_empty()`;
+`every_budget_produces_the_same_bytes_as_retained_mode` caught it and pins it.
+
+**15. Determinism is by ordered merge, not by luck.** Phase A's per-chunk key lists are merged in
+**chunk order**, which is what reproduces the sequential first-seen column order; phase B's
+rendered buffers are drained in **chunk index order**. Neither may become "whatever finishes
+first" — the column layout and the row order both depend on it, and so does which validation error
+surfaces when several chunks are bad. `thread_counts_do_not_change_a_single_byte` and
+`key_first_seen_order_survives_chunking` pin both halves.
+
+**16. UTF-8 validation belongs in the worker, not the reader.** `Segment` carries raw bytes and
+`chunk_text` validates inside the worker, so validation parallelizes with everything else; doing
+it once per window at load time cost ~0.25 s on the 1.5 GB run. This is safe only because chunks
+are cut at newlines and a multibyte sequence never contains one, so a chunk boundary can never
+split a character.
+
+**17. The hand-rolled `FxHasher` is a performance choice, not a security one.** SipHash's
+DoS resistance buys nothing here — the keys come from logs the operator chose to convert — and it
+costs real time across the ~10M lookups a large run makes. Do not use it for anything reached by
+untrusted input selection.
+
+**18. Two crate APIs that everyone gets wrong here.** Both were verified against docs.rs, and both
 look like bugs if you don't know:
 
 - **`sha2 0.11` / `digest 0.11` provide no `std::io::Write` impl** — removed on purpose, with a
@@ -256,13 +368,20 @@ look like bugs if you don't know:
   says to use it. In 2.x `whoami::hostname()` and `whoami::username()` return
   `whoami::Result<String>` directly and are not deprecated.
 
-**14. `{:02x}`, never `{:x}`, when hex-encoding a digest.** A `0x0f` byte renders as `f` under
+**19. `{:02x}`, never `{:x}`, when hex-encoding a digest.** A `0x0f` byte renders as `f` under
 `{:x}` and silently shortens the hash. `hex_encoding_pads_single_digit_bytes_with_a_leading_zero`
 pins it, because published test vectors mostly don't.
 
 ## Behavior contracts (chosen by the user; don't change without asking)
 
-- Any unreadable input **aborts** the whole run — no partial CSV, no skip-and-continue.
+- Any unreadable input **aborts** the whole run — no partial CSV, no skip-and-continue. Same for
+  an input that is not valid UTF-8.
+- **The output is byte-identical whatever the thread count, and whichever mode ran.** This is a
+  contract, not an implementation detail: a traced CSV has to be reproducible by a third party on
+  different hardware. Any change that makes output depend on scheduling is a bug.
+- Memory is bounded by `MEMORY_BUDGET` (1.5 GiB, `pipeline.rs:37`), not constant. It is a soft
+  cap — a single line longer than the budget is still read whole — and a compile-time constant,
+  not a flag.
 - Rows carry **no** source-file column, even when many files merge into one CSV.
 - `--ext` defaults to `cef`, applies only to directory input, tolerates a leading dot.
 - Directory input is **non-recursive**; a subdirectory named `archive.cef` is ignored.
@@ -273,15 +392,28 @@ pins it, because published test vectors mostly don't.
 - The transcript is named `<output-stem>_summary.txt` and is **overwritten** in full each traced run.
 - A transcript that cannot be written is a **warning on stderr, exit 0** — the conversion itself
   succeeded, and the exit status goes on meaning that. Do not promote it to `fail()`.
-- The duration in the transcript covers the two passes **only**, so it deliberately does not
-  reconcile with `ended - started`; the gap is the hashing.
+- The duration in the transcript covers the two phases **only**, so it deliberately does not
+  reconcile with `ended - started`; the gap is the hashing, which is now the larger share.
 
 ## Testing
 
-83 tests: 31 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte),
-34 in `main.rs` (CSV quoting, path/permission validation, end-to-end conversion for all three
-formats, directory merging, trace destination validation), 18 in `trace.rs` (hashing, the
-transcript's destination, rendering).
+99 tests: 35 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte,
+the SWAR scans against a naive one), 14 in `pipeline.rs` (CSV quoting, window boundaries,
+thread-count determinism, chunk-order key merging, stale-cell leakage), 33 in `main.rs`
+(path/permission validation, end-to-end conversion for all three formats, directory merging,
+trace destination validation), 17 in `trace.rs` (hashing, the transcript's destination,
+rendering).
+
+Three habits specific to this suite:
+
+- **The golden digest is the safety net for optimization work.**
+  `the_sample_conversion_matches_its_recorded_digest` pins `forti_sample.cef` → an exact SHA-256,
+  the same one the README's sample transcript shows. Unit tests catch logic errors; that digest
+  catches the byte-level drift a parser rewrite actually produces. Any change to the conversion
+  should also be diffed against a large corpus before it lands — see *Benchmarking*.
+- **Pipeline tests pin `budget`, `threads` and `chunk_target` explicitly.** A test that leaves
+  them at their defaults exercises one machine's core count over a two-line input, i.e. nothing.
+  `chunk_target: Some(1)` forces one chunk per line and is how the ordering tests get their teeth.
 
 Two habits specific to the trace tests:
 
@@ -301,6 +433,42 @@ timestamp and an atomic counter — no dev-dependencies, and safe under parallel
 
 Worth repeating when adding tests: **verify a new test can actually fail.** Temporarily revert the
 fix it covers and confirm it goes red.
+
+## Benchmarking
+
+**This file is the only place performance numbers live** — `README.md` deliberately carries none
+(see *CLI surface*). The figures in *The two-phase design* were taken the way described here;
+reproduce them before claiming a speedup or clearing a regression, and update them here when they
+move.
+
+Corpora, built from the fixture into a scratch directory (not the repo):
+
+| corpus | recipe |
+| --- | --- |
+| ~110 MB | `forti_sample.cef` repeated 10,240× |
+| ~110 MB, wide | same, with `uq<n>=v<n>` appended to every 200th line, 500 distinct keys |
+| ~1.5 GB | repeated 143,360× — just under the budget, so it stays in retained mode |
+| ~1.65 GB | the 1.5 GB and 110 MB corpora concatenated, to force **windowed** mode |
+
+Method: one warmup run, then best-of-5 under `/usr/bin/time -l`, reading `real` and `maximum
+resident set size`. Always `-f syslog`. Both modes must be measured — they are different code
+paths, and the windowed one is where a memory regression hides (invariant 13 was found exactly
+this way, and only on the 1.65 GB corpus).
+
+Correctness gate, every time, before looking at any timing: convert the corpora and diff the
+output digests against these, recorded from **1.1.0** before the 1.2.0 optimization work began
+and unchanged by all of it. A speedup that changes an output byte is a bug.
+
+```
+411e998a265dc90d07023fb286d3283422f75df1ec3c9c0cfabc7eed5d40ec2d  ~110 MB
+4c4b1b7f95a3cd0b4dc6b0e60af249f623809ab9bbdd7037d914bad00947f0ad  ~110 MB, wide
+edf83bf00a1215d70538dd7d5123f8a8e2463ae54949101b42030aa542ffa454  ~1.5 GB
+```
+
+These hold only for corpora built exactly as the table says, `-f syslog`. The 1.65 GB corpus has
+no digest here because it is a concatenation — check its row count instead,
+`(143360 + 10240) * 14 + 1` = 2,150,401, which is what catches a dropped window.
+`forti_sample.cef`'s own digest needs no note here: it is pinned in a test.
 
 ## Reference data
 
@@ -326,18 +494,38 @@ Nothing reads them; they predate the current CLI and can be deleted.
 - The binary digest is of the executable file on disk, read after the run — not of the running
   image, and `current_exe()` may resolve to a moved or replaced file. Worded that way in the
   transcript on purpose; keep it honest.
-- Branch is `main`, with one commit (`dc19147 Initial commit`); `.gitignore` is untracked.
+- The memory budget is a compile-time constant. A `--memory` flag is the obvious next step and
+  nothing in the design resists it; it just has not been asked for.
+- Hashing under `-t` is single-threaded, so it now costs more wall time than the conversion it
+  describes (0.14 s against 0.08 s on 110 MB). Hashing the inputs in parallel would fix that;
+  the ordering constraint in `Transcript::gather` (hash *after* the passes) must survive it.
+- `-t`'s three extra reads are not covered by the memory budget, though they are bounded (64 KiB).
+- Branch is `main`; `.gitignore` is untracked.
 - No license file yet.
 
 ## State at handover
 
-Feature-complete for what has been asked so far, and green: 83 tests pass, `cargo fmt --check` is
-clean, and all three build profiles emit zero warnings. The last verification run converted the
-14-line sample under `-t` and confirmed all three recorded digests against `shasum -a 256`, then
-ran 110 MB / 10 files traced and untraced to check the memory invariant held.
+Feature-complete for what has been asked so far, and green: 99 tests pass, `cargo fmt --check` is
+clean, and all three build profiles emit zero warnings.
 
-No known bugs are outstanding. Fixed along with `--trace`: `-o` pointing at an input used to
-truncate that input before reading it, silently destroying the log.
+1.2.0 is the speedup release: **~11× faster** (110 MB: 0.92 s → 0.08 s; 1.5 GB: 13.1 s → 1.2 s)
+in exchange for the constant-memory guarantee, which the user traded away deliberately with a
+2 GB ceiling in mind. The route was windowed reads → parallel chunks → FxHash → SWAR scans, each
+step measured, each verified byte-identical against digests recorded from 1.1.0 before any code
+changed. Two bugs were caught by the new tests during that work and are pinned by invariants 13
+and 14; both were in the window reader, neither in the parser.
 
-Natural next steps, none started: a license file, per-file format auto-detection, and an optional
-source-file column — the last two would both reverse an explicit user decision, so ask first.
+The last verification run converted all four corpora against the 1.1.0 digests (all match),
+converted the 14-line sample under `-t` and confirmed all three recorded digests against
+`shasum -a 256`, and measured both the retained and windowed modes.
+
+The README was then stripped of every performance figure at the user's request — the speedup is
+described there qualitatively and nowhere numerically. That is a standing convention, not a gap
+to fill in later; the numbers, the corpora and the method all live in this file instead. See
+*CLI surface* for the two things in the README that resemble measurements but are not.
+
+No known bugs are outstanding.
+
+Natural next steps, none started: a license file, a `--memory` flag, parallel hashing under `-t`,
+per-file format auto-detection, and an optional source-file column — the last two would both
+reverse an explicit user decision, so ask first.

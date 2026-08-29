@@ -173,16 +173,23 @@ fn split_header_fields(s: &str) -> Option<([&str; 7], &str)> {
     let mut start = 0;
     let mut i = 0;
 
-    while i < bytes.len() && found < 7 {
-        match bytes[i] {
-            b'\\' => i += 2, // escaped character, skip the pair
-            b'|' => {
-                fields[found] = &s[start..i];
-                found += 1;
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
+    while found < 7 {
+        i = find_stop(
+            bytes,
+            i,
+            |w| eq_lanes(w, b'\\') | eq_lanes(w, b'|'),
+            |b| b == b'\\' || b == b'|',
+        );
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'\\' {
+            i += 2; // escaped character, skip the pair
+        } else {
+            fields[found] = &s[start..i];
+            found += 1;
+            start = i + 1;
+            i += 1;
         }
     }
 
@@ -234,10 +241,23 @@ impl<'a> ExtensionPairs<'a> {
     }
 }
 
-impl<'a> Iterator for ExtensionPairs<'a> {
-    type Item = (&'a str, Cow<'a, str>);
+// One key/value pair as raw slices of the line, before any unescaping. The
+// value excludes a quoted value's quotes; `escaped` is true exactly when the
+// raw value contains a backslash, so a caller can defer the unescape without
+// rescanning for one.
+pub struct RawPair<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+    pub quoted: bool,
+    pub escaped: bool,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'a> ExtensionPairs<'a> {
+    // Scans the next pair without resolving escapes. The conversion pipeline
+    // consumes this directly: key discovery needs no values at all, and the
+    // renderer unescapes into a reusable scratch buffer instead of a String
+    // per value. `Iterator::next` is a thin wrapper over this.
+    pub fn next_raw(&mut self) -> Option<RawPair<'a>> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut i = self.i;
@@ -253,9 +273,7 @@ impl<'a> Iterator for ExtensionPairs<'a> {
 
         // key: everything up to '='
         let key_start = i;
-        while i < len && bytes[i] != b'=' {
-            i += 1;
-        }
+        i = find_stop(bytes, i, |w| eq_lanes(w, b'='), |b| b == b'=');
         if i >= len {
             self.i = i;
             return None; // malformed trailing text with no '=', stop here
@@ -263,32 +281,48 @@ impl<'a> Iterator for ExtensionPairs<'a> {
         let key = &self.line[key_start..i];
         i += 1; // consume '='
 
-        let value: Cow<'a, str>;
+        let quoted = i < len && bytes[i] == b'"';
+        let mut escaped = false;
+        let value;
 
-        if i < len && bytes[i] == b'"' {
+        if quoted {
             // quoted value: runs to the next unescaped quote
             i += 1; // consume opening quote
             let value_start = i;
-            while i < len {
-                match bytes[i] {
-                    b'\\' if i + 1 < len => i += 2, // escaped pair, skip both
-                    b'"' => break,
-                    _ => i += 1,
+            loop {
+                i = find_stop(
+                    bytes,
+                    i,
+                    |w| eq_lanes(w, b'\\') | eq_lanes(w, b'"'),
+                    |b| b == b'\\' || b == b'"',
+                );
+                if i >= len || bytes[i] == b'"' {
+                    break;
                 }
+                escaped = true;
+                // escaped pair, skip both; a trailing lone backslash stands
+                // for itself
+                i += if i + 1 < len { 2 } else { 1 };
             }
-            let raw = &self.line[value_start..i.min(len)];
+            value = &self.line[value_start..i.min(len)];
             if i < len {
                 i += 1; // consume closing quote
             }
-            value = unescape(raw, &['"', '=', '\\'], true);
         } else {
             // unquoted value: keep consuming, including spaces, until we hit
             // whitespace that's actually followed by the next "key=" token
             let value_start = i;
             let mut value_end = len;
             while i < len {
+                i = find_stop(bytes, i, value_stop_lanes, is_value_stop);
+                if i >= len {
+                    break;
+                }
                 match bytes[i] {
-                    b'\\' if i + 1 < len => i += 2, // escaped pair, skip both
+                    b'\\' => {
+                        escaped = true;
+                        i += if i + 1 < len { 2 } else { 1 };
+                    }
                     c if c.is_ascii_whitespace() => {
                         if let Some(next_key_start) = find_next_key_start(bytes, i) {
                             value_end = i; // drop the separating whitespace
@@ -297,14 +331,58 @@ impl<'a> Iterator for ExtensionPairs<'a> {
                         }
                         i += 1;
                     }
+                    // a control byte below 0x21 that is not whitespace: it
+                    // belongs to the value, keep scanning
                     _ => i += 1,
                 }
             }
-            value = unescape(&self.line[value_start..value_end], &['=', '\\'], true);
+            value = &self.line[value_start..value_end];
         }
 
         self.i = i;
-        Some((key, value))
+        Some(RawPair {
+            key,
+            value,
+            quoted,
+            escaped,
+        })
+    }
+}
+
+impl<'a> Iterator for ExtensionPairs<'a> {
+    type Item = (&'a str, Cow<'a, str>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let raw = self.next_raw()?;
+        // `escaped` is precisely "the raw value contains a backslash", so the
+        // borrow decision needs no rescan.
+        let value = if raw.escaped {
+            unescape(raw.value, value_literals(raw.quoted), true)
+        } else {
+            Cow::Borrowed(raw.value)
+        };
+        Some((raw.key, value))
+    }
+}
+
+// The characters a backslash makes literal inside an extension value; a quoted
+// value additionally escapes its delimiting quote.
+fn value_literals(quoted: bool) -> &'static [char] {
+    if quoted {
+        &['"', '=', '\\']
+    } else {
+        &['=', '\\']
+    }
+}
+
+// Appends a raw pair's value, unescaped, to `out`. The renderer keeps resolved
+// values in one reusable scratch buffer; going through `unescape`'s Cow here
+// would allocate a String per escaped value just to copy and drop it.
+pub fn append_unescaped_value(raw: &RawPair<'_>, out: &mut String) {
+    if raw.escaped {
+        unescape_into(raw.value, value_literals(raw.quoted), true, out);
+    } else {
+        out.push_str(raw.value);
     }
 }
 
@@ -323,10 +401,16 @@ fn find_next_key_start(bytes: &[u8], from: usize) -> Option<usize> {
 
     let key_start = j;
     while j < len {
+        j = find_stop(bytes, j, key_stop_lanes, is_key_stop);
+        if j >= len {
+            break;
+        }
         match bytes[j] {
             b'\\' if j + 1 < len => j += 2, // escaped pair, not a delimiter
             b'=' => break,
             c if c.is_ascii_whitespace() => break,
+            // a lone trailing backslash, or a control byte that is not
+            // actually whitespace
             _ => j += 1,
         }
     }
@@ -336,6 +420,94 @@ fn find_next_key_start(bytes: &[u8], from: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+// ---------- SWAR scanning ----------
+//
+// The tokenizer's hot loops advance byte by byte; these helpers jump eight
+// bytes at a time. Each mask flags the lanes of a little-endian u64 that
+// belong to its stop set; find_stop returns the index of the first byte at or
+// after `from` that the set flags, or the slice's length when none does.
+//
+// The masks are the classic zero-in-a-word bit tricks. Borrow propagation can
+// produce false-positive lanes, but only *above* a genuinely flagged lane --
+// below the first true flag every lane computes exactly -- so the lowest
+// flagged lane, the only one used, is always right. The `< 0x21` class
+// over-approximates ASCII whitespace by a few control bytes; every caller
+// re-checks the exact class at the stop byte and just keeps scanning past a
+// false stop, which costs one extra iteration on a byte logs barely contain.
+
+const LSB: u64 = 0x0101_0101_0101_0101;
+const MSB: u64 = 0x8080_8080_8080_8080;
+
+// 0x80 in every lane that holds 0x00.
+#[inline]
+fn zero_lanes(word: u64) -> u64 {
+    word.wrapping_sub(LSB) & !word & MSB
+}
+
+// 0x80 in every lane that holds `byte`.
+#[inline]
+pub(crate) fn eq_lanes(word: u64, byte: u8) -> u64 {
+    zero_lanes(word ^ (LSB * byte as u64))
+}
+
+// 0x80 in every lane below 0x21: all of ASCII whitespace plus the other
+// control bytes, which the callers filter back out.
+#[inline]
+fn below_space_lanes(word: u64) -> u64 {
+    word.wrapping_sub(LSB * 0x21) & !word & MSB
+}
+
+// The first byte at or after `from` that the stop set flags. `lanes` is the
+// SWAR form of the set and `is_stop` the same set (or its byte-wise
+// over-approximation) for the sub-word tail; the two must agree.
+#[inline]
+pub(crate) fn find_stop(
+    bytes: &[u8],
+    from: usize,
+    lanes: impl Fn(u64) -> u64,
+    is_stop: impl Fn(u8) -> bool,
+) -> usize {
+    let len = bytes.len();
+    let mut i = from;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mask = lanes(word);
+        if mask != 0 {
+            // Little-endian: the lowest set lane is the earliest byte.
+            return i + (mask.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < len && !is_stop(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+// The stop set of an unquoted value scan: an escape, or anything that might
+// be whitespace.
+#[inline]
+fn value_stop_lanes(word: u64) -> u64 {
+    eq_lanes(word, b'\\') | below_space_lanes(word)
+}
+
+#[inline]
+fn is_value_stop(byte: u8) -> bool {
+    byte == b'\\' || byte < 0x21
+}
+
+// The stop set of the key lookahead: an escape, a delimiter, or anything that
+// might be whitespace.
+#[inline]
+fn key_stop_lanes(word: u64) -> u64 {
+    eq_lanes(word, b'\\') | eq_lanes(word, b'=') | below_space_lanes(word)
+}
+
+#[inline]
+fn is_key_stop(byte: u8) -> bool {
+    byte == b'\\' || byte == b'=' || byte < 0x21
 }
 
 // Undoes CEF's backslash escaping. `literals` are the characters a backslash
@@ -348,6 +520,11 @@ fn unescape<'a>(raw: &'a str, literals: &[char], newlines: bool) -> Cow<'a, str>
     }
 
     let mut out = String::with_capacity(raw.len());
+    unescape_into(raw, literals, newlines, &mut out);
+    Cow::Owned(out)
+}
+
+fn unescape_into(raw: &str, literals: &[char], newlines: bool, out: &mut String) {
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
@@ -372,7 +549,6 @@ fn unescape<'a>(raw: &'a str, literals: &[char], newlines: bool) -> Cow<'a, str>
             _ => out.push('\\'),
         }
     }
-    Cow::Owned(out)
 }
 
 // Header fields escape a literal pipe and a literal backslash. Equals signs
@@ -404,6 +580,71 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
+    }
+
+    // ---------- SWAR scanning ----------
+
+    fn assert_scan_matches(
+        buffer: &[u8],
+        lanes: impl Fn(u64) -> u64 + Copy,
+        is_stop: impl Fn(u8) -> bool + Copy,
+    ) {
+        for from in 0..=buffer.len() {
+            let mut naive = from;
+            while naive < buffer.len() && !is_stop(buffer[naive]) {
+                naive += 1;
+            }
+            assert_eq!(
+                find_stop(buffer, from, lanes, is_stop),
+                naive,
+                "from {from} in {buffer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_stop_agrees_with_a_naive_scan_at_every_offset() {
+        // Every stop set the parser uses, against buffers planting stop and
+        // near-miss bytes at every lane position. 0x3c is '=' minus one and
+        // 0x21 sits just above the whitespace bound -- the neighbours that
+        // tickle the masks' borrow-propagation false positives -- and the
+        // second round plants a true zero lane right below each byte so those
+        // borrows actually fire.
+        let interesting: &[u8] = &[
+            b'=', b'\\', b'|', b'"', b' ', b'\t', b'\n', b'\r', 0x0c, 0x00, 0x01, 0x20, 0x21, 0x3c,
+            0x3d, 0x5b, 0x5c, 0x7c, 0x7d, 0x80, 0xe6, 0xff,
+        ];
+
+        let mut buffers: Vec<Vec<u8>> = Vec::new();
+        for &byte in interesting {
+            for position in 0..24 {
+                let mut buffer = vec![b'x'; 24];
+                buffer[position] = byte;
+                buffers.push(buffer);
+            }
+            for position in 0..16 {
+                let mut buffer = vec![b'x'; 24];
+                buffer[position] = 0x00;
+                buffer[position + 1] = byte;
+                buffers.push(buffer);
+            }
+        }
+
+        for buffer in &buffers {
+            assert_scan_matches(buffer, |w| eq_lanes(w, b'='), |b| b == b'=');
+            assert_scan_matches(
+                buffer,
+                |w| eq_lanes(w, b'\\') | eq_lanes(w, b'"'),
+                |b| b == b'\\' || b == b'"',
+            );
+            assert_scan_matches(
+                buffer,
+                |w| eq_lanes(w, b'\\') | eq_lanes(w, b'|'),
+                |b| b == b'\\' || b == b'|',
+            );
+            assert_scan_matches(buffer, value_stop_lanes, is_value_stop);
+            assert_scan_matches(buffer, key_stop_lanes, is_key_stop);
+        }
     }
 
     // ---------- unescape ----------
@@ -726,6 +967,86 @@ mod tests {
             pairs("emoji=🔥🔥 fire act=block"),
             expected(&[("emoji", "🔥🔥 fire"), ("act", "block")])
         );
+    }
+
+    // ---------- the raw-pair layer ----------
+
+    // Extensions covering every tokenizer path: unquoted, quoted, escapes in
+    // both, multi-word values, trailing lone backslashes, malformed tails.
+    const TRICKY_EXTENSIONS: &[&str] = &[
+        "src=1.2.3.4 spt=443",
+        "FTNTFGTdstcountry=United States FTNTFGTsrccountry=Reserved",
+        r"msg=hello world\=x act=block",
+        r#"msg="she said \"hi\"" act=block"#,
+        r"raw=Method\=GET|User-Agent\=curl/7.47.0 path=C:\\temp",
+        r"msg=line1\nline2 end\",
+        r#"k="unterminated \" tail"#,
+        "trailing=",
+        "  lead=space  gap=2",
+        "city=東京 都市 emoji=🔥🔥 fire",
+    ];
+
+    #[test]
+    fn raw_pairs_report_quoting_and_escaping() {
+        let mut pairs = ExtensionPairs::new(r#"a=plain b="quo ted" c=has\=escape"#);
+
+        let a = pairs.next_raw().unwrap();
+        assert_eq!(
+            (a.key, a.value, a.quoted, a.escaped),
+            ("a", "plain", false, false)
+        );
+
+        let b = pairs.next_raw().unwrap();
+        assert_eq!(
+            (b.key, b.value, b.quoted, b.escaped),
+            ("b", "quo ted", true, false)
+        );
+
+        let c = pairs.next_raw().unwrap();
+        assert_eq!(
+            (c.key, c.value, c.quoted, c.escaped),
+            ("c", r"has\=escape", false, true)
+        );
+
+        assert!(pairs.next_raw().is_none());
+    }
+
+    #[test]
+    fn the_escaped_flag_matches_the_presence_of_a_backslash() {
+        // The iterator's borrow-or-allocate decision rides on this flag, so it
+        // must agree exactly with what a rescan of the raw value would find.
+        for extension in TRICKY_EXTENSIONS {
+            let mut pairs = ExtensionPairs::new(extension);
+            while let Some(raw) = pairs.next_raw() {
+                assert_eq!(
+                    raw.escaped,
+                    raw.value.contains('\\'),
+                    "key {:?} value {:?} in {extension:?}",
+                    raw.key,
+                    raw.value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_unescaped_value_agrees_with_the_iterator() {
+        // The renderer's scratch-buffer path and the public Cow path must
+        // resolve every escape identically.
+        for extension in TRICKY_EXTENSIONS {
+            let via_iterator: Vec<(String, String)> = pairs(extension);
+
+            let mut via_scratch = Vec::new();
+            let mut scratch = String::new();
+            let mut raw_pairs = ExtensionPairs::new(extension);
+            while let Some(raw) = raw_pairs.next_raw() {
+                scratch.clear();
+                append_unescaped_value(&raw, &mut scratch);
+                via_scratch.push((raw.key.to_string(), scratch.clone()));
+            }
+
+            assert_eq!(via_iterator, via_scratch, "for {extension:?}");
+        }
     }
 
     #[test]
