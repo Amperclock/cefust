@@ -59,11 +59,11 @@ cargo run --release -- -i forti_sample.cef -o /tmp/out.csv -f syslog -t   # + tr
 | `-o`, `--output` | `output.csv` | One CSV, however many inputs there are |
 | `-f`, `--format` | `extension` | `syslog` / `plain` / `extension`; a clap `ValueEnum`, so a bad value is rejected with the valid list rather than silently defaulting |
 | `-e`, `--ext` | `cef` | Directory input only; a leading dot is tolerated |
-| `-v`, `--verbose` | off | Lists the resolved input files and the discovered extension keys |
+| `-v`, `--verbose` | off | Narrates the run; see *The verbose narration* |
 | `-t`, `--trace` | off | Writes `<output-stem>_summary.txt` beside the CSV; see *The trace transcript* |
 | `-V`, `--version` | — | Added with `-t`, since the transcript reports a version |
 
-Help text comes from `///` doc comments on `Args` (`main.rs:19`), and `README.md` reproduces the
+Help text comes from `///` doc comments on `Args` (`main.rs:20`), and `README.md` reproduces the
 `--help` block verbatim. Change one, change the other — nothing enforces it.
 
 Version lives in `Cargo.toml` only; `--version` and the transcript both read `CARGO_PKG_VERSION`.
@@ -77,14 +77,15 @@ look like they came from the same run.
 user-facing document should not go stale the moment someone runs the tool on different hardware,
 and a benchmark reprinted without its method invites exactly that. State performance
 qualitatively there ("parallel across cores", "substantially faster") and let *this* file hold
-the measurements, which it can, because it also holds the corpora and the method. Two things in
+the measurements, which it can, because it also holds the corpora and the method. Three things in
 the README look like numbers and are not, so leave them alone: the **1.5 GiB budget**, which is a
-design constant a user needs in order to predict memory, and the `conversion:` line inside the
-sample transcript, which illustrates the tool's own output format.
+design constant a user needs in order to predict memory, the `conversion:` line inside the sample
+transcript, and the durations inside the sample `-v` block. The last two illustrate the tool's own
+output format on a fixture-sized input; neither is a claim about throughput.
 
 ## Architecture
 
-Four source files. The rule that matters is the purity split, not the file count:
+Five source files. The rule that matters is the purity split, not the file count:
 
 | File | Role |
 | --- | --- |
@@ -92,10 +93,14 @@ Four source files. The rule that matters is the purity split, not the file count
 | `src/pipeline.rs` | The conversion: window reading, chunking, the thread pool, row rendering, CSV writing. |
 | `src/custom_structures.rs` | All parsing. Pure functions over `&str`; performs no I/O and knows nothing about files. |
 | `src/trace.rs` | Everything `--trace` writes: hashing, host/program lookup, the transcript. Unreachable without `-t`. |
+| `src/status.rs` | Everything `--verbose` prints: the settings summary, the file list, the narration of both passes. Unreachable without `-v`. |
 
 `trace.rs` and `pipeline.rs` were split out rather than folded into `main.rs` to keep the
 conversion path readable; the invariant to preserve is that **`custom_structures.rs` never gains
 I/O**. `main.rs` is now validation and wiring only — the passes live behind `Conversion`.
+`status.rs` follows `trace.rs`'s pattern: one flag's entire output in one file, so no wording for
+the terminal lives in the conversion path. The pipeline reports through the `Progress` trait
+(`pipeline.rs:61`) and knows nothing about how any of it is presented.
 
 Everything else at the root is documentation or fixtures: `README.md` (user-facing), this file,
 `forti_sample.cef` (the fixture), and two scratch leftovers noted under *Reference data*.
@@ -107,9 +112,9 @@ reading the last line — a device can emit a new key anywhere in the input. So 
 two phases separated by a hard barrier, and **that barrier is not negotiable**: phase A finishes
 over every input before phase B writes a byte.
 
-1. `Conversion::discover_keys` (`pipeline.rs:111`) — scans every line of every input, accumulating
+1. `Conversion::discover_keys` (`pipeline.rs:158`) — scans every line of every input, accumulating
    the union of extension keys in first-seen order. That ordering becomes the column layout.
-2. `Conversion::write_csv` (`pipeline.rs:148`) — writes the header, then one CSV row per line.
+2. `Conversion::write_csv` (`pipeline.rs:199`) — writes the header, then one CSV row per line.
 
 What changed in 1.2.0 is the unit of work, not the phase structure. Inputs are read in **window
 groups**: as many whole files as fit `MEMORY_BUDGET`, or budget-sized runs of lines for a file
@@ -142,7 +147,7 @@ much larger relative cost than it used to be: **110 MB traced measured 0.22 s / 
 
 ### Parsing layers
 
-`ParsedLine::parse` (`custom_structures.rs:123`) peels the envelope named by `-f`, then
+`ParsedLine::parse` (`custom_structures.rs:133`) peels the envelope named by `-f`, then
 `ExtensionPairs` tokenizes what's left:
 
 ```
@@ -155,52 +160,85 @@ Dec 27 11:07:55 FGT-A-LOG CEF: 0|Fortinet|Fortigate|v6.0.3|00013|traffic:forward
 `syslog` (prefix + header + extension), `plain` (header + extension), `extension` (bare pairs).
 Lines that don't match are skipped, not fatal.
 
+### The verbose narration
+
+`-v` is the only thing `status.rs` exists for, and the coupling to the pipeline is one trait:
+`Progress` (`pipeline.rs:61`). `main` builds a `Status`, hands it to `Conversion::report_to`, and
+the conversion calls four methods as it goes — `reading`, `scanned`, `rendering`, `rendered`.
+Three properties are deliberate:
+
+- **Every call is made from the single-threaded group loop, never from a worker.** A run therefore
+  narrates itself identically whatever the thread count, which is the same contract the output
+  itself keeps. `the_narration_does_not_depend_on_the_thread_count` pins it.
+- **Reporting is per file and per group, never per line.** A run emits a handful of formatted
+  strings whatever the input size, so `-v` costs nothing measurable and needs no benchmark of its
+  own. Row counts come back with the rendered buffers rather than from a shared counter.
+- **Nothing it prints can fail the run.** A status line that will not write is dropped
+  (`cefust -v | head` closes the pipe long before a large conversion ends), which is the same
+  call the transcript makes for a different reason.
+
+Where the reports land differs by mode, and that is worth knowing before "fixing" it: phase A
+reports a `read` per file (or per window), while phase B reports `converting` per segment and only
+re-reads — so only prints `read` — in windowed mode. A file whose size is an exact multiple of
+the budget gets one last `read` line for the window that turns out empty; that is `has_more`'s
+conservatism showing through, not a bug.
+
 ## Function map
 
 ### `src/main.rs`
 
-- `main:42` — capture argv, resolve inputs, validate every destination, run both phases, then
-  write the transcript if `-t` was given.
-- `fail:116` — prints `error: …` and exits 1. Deliberately **not** called from the validation
+- `main:44` — capture argv, resolve inputs, validate every destination, run both phases, then
+  write the transcript if `-t` was given. The `Status` is built before the `Conversion` because the
+  conversion borrows it for the whole run; without `-v` it is `None` and the old one-line summary
+  is all that prints.
+- `fail:151` — prints `error: …` and exits 1. Deliberately **not** called from the validation
   functions: they return `Result<_, String>` so tests can assert on failures without
   `std::process::exit` killing the test binary. Keep that split.
-- `collect_input_files:128` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
+- `collect_input_files:163` — resolves `-i` into a sorted `Vec<PathBuf>`. A file path is used as-is
   regardless of extension; a directory contributes non-recursively the files matching `--ext`.
   Opens every candidate to prove readability.
-- `check_readable:181` — opens the file; the only trustworthy permission check.
-- `check_output_writable:260` — rejects a directory or a missing parent, then opens with
+- `check_readable:216` — opens the file; the only trustworthy permission check.
+- `check_output_writable:295` — rejects a directory or a missing parent, then opens with
   `create` **but not `truncate`**.
-- `check_not_an_input:196` — refuses a destination that resolves to one of the inputs. Compares
+- `check_not_an_input:231` — refuses a destination that resolves to one of the inputs. Compares
   canonical paths, and canonicalizes an existing destination *whole* so a symlink sitting at the
   output is caught, not just its parent directory.
-- `check_trace_destination:235` — derives the transcript path and proves it writable, all before
+- `check_trace_destination:270` — derives the transcript path and proves it writable, all before
   the first phase.
 
 ### `src/pipeline.rs`
 
-- `Conversion:53` — one conversion. `new:95` reads `available_parallelism`; `budget`, `threads`
+- `Progress:61` — the four reports `-v` renders; see *The verbose narration*.
+- `Conversion:80` — one conversion. `new:124` reads `available_parallelism`; `budget`, `threads`
   and `chunk_target` are private knobs the tests pin to force windowing and multi-chunk runs on
-  tiny inputs. Nothing on the CLI reaches them.
-- `discover_keys:111` / `write_csv:148` — the two phases. `write_csv` consumes `retained` if
+  tiny inputs. Nothing on the CLI reaches them. `report_to:141` attaches a sink, and
+  `threads:148` / `budget:152` read back what `-v` reports.
+- `discover_keys:158` / `write_csv:199` — the two phases. `write_csv` consumes `retained` if
   `discover_keys` left it there, and otherwise re-reads.
-- `Segment:69` — one run of complete lines from one input, still **raw bytes**. Validation is
+- `Segment:98` — one run of complete lines from one input, still **raw bytes**. Validation is
   deliberately not done here; see invariant 3.
-- `Chunk:77` / `chunk_text:85` — one work unit and its UTF-8 check, which runs inside the worker.
-- `GroupReader:268` / `next_group:300` — window groups. `has_more:296` is conservative on
-  purpose: a false "more" only costs the retained fast path, never correctness.
-- `read_window:375` — reads a window, trims to the last newline, carries the partial tail into
+- `Chunk:106` / `chunk_text:114` — one work unit and its UTF-8 check, which runs inside the worker.
+- `group_bytes:336` — how much of the budget a loaded group holds; the figure `-v` reports and
+  the one `chunk_target_for` divides up.
+- `GroupReader:345` / `next_group:383` — window groups, and where every `reading` report is made
+  — before the read, so a big file is announced as it starts rather than once it lands.
+  `has_more:379` is conservative on purpose: a false "more" only costs the retained fast path,
+  never correctness.
+- `read_window:467` — reads a window, trims to the last newline, carries the partial tail into
   the next one. Its second return value is *file exhausted*, **not** *read hit EOF* — see
   invariant 14.
-- `read_up_to:420` — `reserve_exact` before the read is load-bearing; see invariant 13.
-- `chunks_of:444` — cuts a group at line boundaries, in input order.
-- `complete_lines:475` — the lines of a chunk, matching what the old `read_line` loop produced.
-- `scan_group_keys:505` / `chunk_keys:543` — phase A workers. Results are indexed so the caller
+- `read_up_to:512` — `reserve_exact` before the read is load-bearing; see invariant 13.
+- `chunks_of:536` — cuts a group at line boundaries, in input order.
+- `complete_lines:567` — the lines of a chunk, matching what the old `read_line` loop produced.
+- `scan_group_keys:597` / `chunk_keys:635` — phase A workers. Results are indexed so the caller
   merges in chunk order.
-- `Renderer:584` / `render_chunk:607` — phase B worker state, reused across chunks. `Source:569`
-  and `Cell:575` are the generation-stamped row slots (invariant 8).
-- `render_group:202` — spawns the workers, drains the channel, reorders by chunk index.
-- `FxHasher:692` — the hand-rolled hasher; see invariant 12.
-- `write_csv_row:736`, `needs_quoting:752`, `write_csv_field:763` — RFC 4180 writer.
+- `Renderer:676` / `render_chunk:702` — phase B worker state, reused across chunks. `Source:661`
+  and `Cell:667` are the generation-stamped row slots (invariant 8). `render_chunk` returns its row
+  count alongside the buffer: skipped lines are not rows, so the count cannot be recovered later.
+- `render_group:252` — spawns the workers, drains the channel, reorders by chunk index, and sums
+  the row counts as it drains.
+- `FxHasher:789` — the hand-rolled hasher; see invariant 12.
+- `write_csv_row:833`, `needs_quoting:849`, `write_csv_field:860` — RFC 4180 writer.
 
 ### `src/trace.rs`
 
@@ -217,27 +255,51 @@ Lines that don't match are skipped, not fatal.
 - `hash_file:235` — streams through `HASH_CHUNK` (64 KiB). See invariant 12.
 - `hex:261`, `resolved:275`, `timestamp:284`, `duration:292`, `or_unavailable:304`.
 
+### `src/status.rs`
+
+- `Settings:27` — what the opening summary needs, borrowed from `main`. `directory` decides
+  whether `--ext` is mentioned at all, since it does not apply to a single file.
+- `Status:40` — the sink. `RefCell` because the pipeline reports through a shared reference while
+  `main` still writes to the same handle; `rows` accumulates the per-group counts so `wrote:162`
+  can total the run.
+- `settings:60`, `files:87`, `scanning:133`, `columns:140`, `writing:155`, `wrote:162`, `done:180`
+  — the blocks `main` prints, in the order it prints them. `files` stats each input, which is the
+  only I/O in the file beyond the writer.
+- `line:186` — the one place anything is written, and where a write error is dropped rather than
+  propagated.
+- `Progress for Status:202` — the four pipeline reports.
+- `name:245` — progress lines show the file name, not the path. Safe because `-i` takes one file
+  or one directory scanned without recursion, so names in a run cannot collide; the file list above
+  has already given both in full.
+- `plural:254`, `size:261`, `count:281`, `duration:296` — the number formatting. `size` guards
+  against rounding to "1024.0 KiB"; `duration` is deliberately *not* `trace.rs`'s, which has a
+  document format to keep.
+- `wrapped:309` — greedy wrap of the key list, each broken line keeping its comma. A wide device
+  emits hundreds of keys and both obvious layouts — one long line, or one key per line — are
+  unreadable.
+
 ### `src/custom_structures.rs`
 
-- `LogFormat:6`, `header_columns:17` — the format enum (also the clap `ValueEnum`) and the columns
-  each format contributes ahead of the extension keys.
-- `CEFLine:50` / `parse:65` — the seven header fields, as `Cow<'a, str>`.
-- `SyslogLine:82` / `parse:92` — `date`/`time`/`host` plus a nested `CEFLine`.
-- `ParsedLine:113` — the union type the passes actually consume: `parse:123`, `extension:131`,
-  `fill_header_fields:142`, `MAX_HEADER_FIELDS:121`.
-- `split_header_fields:169` — splits at the first seven *unescaped* pipes into a stack array.
-- `next_token:196` — byte range of the next whitespace-delimited token.
-- `ExtensionPairs:228` / `new:235` — the tokenizer. Fields are private on purpose: `new` is the
+- `LogFormat:6`, `name:18`, `header_columns:27` — the format enum (also the clap `ValueEnum`),
+  the spelling `-f` uses for it, and the columns each format contributes ahead of the extension
+  keys. `name` exists because `Debug` prints `Syslog` where the CLI says `syslog`.
+- `CEFLine:60` / `parse:75` — the seven header fields, as `Cow<'a, str>`.
+- `SyslogLine:92` / `parse:102` — `date`/`time`/`host` plus a nested `CEFLine`.
+- `ParsedLine:123` — the union type the passes actually consume: `parse:133`, `extension:141`,
+  `fill_header_fields:152`, `MAX_HEADER_FIELDS:131`.
+- `split_header_fields:179` — splits at the first seven *unescaped* pipes into a stack array.
+- `next_token:213` — byte range of the next whitespace-delimited token.
+- `ExtensionPairs:238` / `new:245` — the tokenizer. Fields are private on purpose: `new` is the
   only way to build one, so the cursor can't be desynchronised from the line it points into.
-- `RawPair:248` / `next_raw:260` — the real work. Yields the value **unresolved**, with `escaped`
-  flagging whether a backslash is present. `Iterator::next:355` is a thin wrapper that turns that
-  into a `Cow`; the pipeline calls `next_raw` directly. `append_unescaped_value:381` is the
+- `RawPair:258` / `next_raw:270` — the real work. Yields the value **unresolved**, with `escaped`
+  flagging whether a backslash is present. `Iterator::next:365` is a thin wrapper that turns that
+  into a `Cow`; the pipeline calls `next_raw` directly. `append_unescaped_value:391` is the
   scratch-buffer path (invariant 1).
-- `find_next_key_start:395` — the one-token lookahead (see below).
-- `find_stop:466` — the SWAR scan every hot loop rides on, with `eq_lanes:451`,
-  `below_space_lanes:458`, and the two composite stop sets `value_stop_lanes:492` /
-  `key_stop_lanes:504`. See invariant 3.
-- `unescape:517`, `unescape_into:527`, `unescape_header:556` — escape resolution, borrowing when
+- `find_next_key_start:405` — the one-token lookahead (see below).
+- `find_stop:476` — the SWAR scan every hot loop rides on, with `eq_lanes:461`,
+  `below_space_lanes:468`, and the two composite stop sets `value_stop_lanes:502` /
+  `key_stop_lanes:514`. See invariant 3.
+- `unescape:527`, `unescape_into:537`, `unescape_header:566` — escape resolution, borrowing when
   there's nothing to undo.
 
 ## Invariants and traps
@@ -345,7 +407,8 @@ which is most of them. The distinction is `eof && carry.is_empty()`;
 rendered buffers are drained in **chunk index order**. Neither may become "whatever finishes
 first" — the column layout and the row order both depend on it, and so does which validation error
 surfaces when several chunks are bad. `thread_counts_do_not_change_a_single_byte` and
-`key_first_seen_order_survives_chunking` pin both halves.
+`key_first_seen_order_survives_chunking` pin both halves. What `-v` prints is bound by the same
+rule for the same reason — see invariant 20.
 
 **16. UTF-8 validation belongs in the worker, not the reader.** `Segment` carries raw bytes and
 `chunk_text` validates inside the worker, so validation parallelizes with everything else; doing
@@ -372,6 +435,15 @@ look like bugs if you don't know:
 `{:x}` and silently shortens the hash. `hex_encoding_pads_single_digit_bytes_with_a_leading_zero`
 pins it, because published test vectors mostly don't.
 
+**20. Progress reports come from the group loop, never from a worker.** Everything `-v` prints is
+emitted between the parallel sections — `reading` from the group reader before the read,
+`rendering` before the workers start, `scanned`/`rendered` once the group is done — so a run's
+account of itself is as reproducible as its output.
+`the_narration_does_not_depend_on_the_thread_count` pins it. Two consequences worth keeping:
+row counts ride back with the rendered buffers and are summed in the *ordered* drain, and nothing
+is reported per line, so `-v` stays free whatever the input size. Moving a report inside a worker
+closure would also force `Sync` on the trait for no gain.
+
 ## Behavior contracts (chosen by the user; don't change without asking)
 
 - Any unreadable input **aborts** the whole run — no partial CSV, no skip-and-continue. Same for
@@ -383,6 +455,9 @@ pins it, because published test vectors mostly don't.
   cap — a single line longer than the budget is still read whole — and a compile-time constant,
   not a flag.
 - Rows carry **no** source-file column, even when many files merge into one CSV.
+- `-v` narrates to **stdout** and never fails a run: a status line that cannot be written is
+  dropped, on the same reasoning that makes an unwritable transcript a warning. Without `-v` the
+  output is the one summary line it has always been.
 - `--ext` defaults to `cef`, applies only to directory input, tolerates a leading dot.
 - Directory input is **non-recursive**; a subdirectory named `archive.cef` is ignored.
 - A directory with no matching files is an **error**, not an empty CSV.
@@ -397,11 +472,12 @@ pins it, because published test vectors mostly don't.
 
 ## Testing
 
-99 tests: 35 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte,
-the SWAR scans against a naive one), 14 in `pipeline.rs` (CSV quoting, window boundaries,
-thread-count determinism, chunk-order key merging, stale-cell leakage), 33 in `main.rs`
-(path/permission validation, end-to-end conversion for all three formats, directory merging,
-trace destination validation), 17 in `trace.rs` (hashing, the transcript's destination,
+122 tests: 35 in `custom_structures.rs` (parser internals, escaping, malformed input, multibyte,
+the SWAR scans against a naive one), 19 in `pipeline.rs` (CSV quoting, window boundaries,
+thread-count determinism, chunk-order key merging, stale-cell leakage, the progress reports), 33 in
+`main.rs` (path/permission validation, end-to-end conversion for all three formats, directory
+merging, trace destination validation), 18 in `status.rs` (the number formatting, the key-list
+wrapping, and every block `-v` prints), 17 in `trace.rs` (hashing, the transcript's destination,
 rendering).
 
 Three habits specific to this suite:
@@ -414,6 +490,16 @@ Three habits specific to this suite:
 - **Pipeline tests pin `budget`, `threads` and `chunk_target` explicitly.** A test that leaves
   them at their defaults exercises one machine's core count over a two-line input, i.e. nothing.
   `chunk_target: Some(1)` forces one chunk per line and is how the ordering tests get their teeth.
+
+Two habits specific to the status tests:
+
+- **Assert on whole blocks, not on fragments.** `-v`'s output is the feature, so the tests compare
+  `text.lines()` against the exact lines. `Status` is generic over its writer and `&mut Vec<u8>`
+  is a `Write`, so no test-only constructor is needed — `Status::new(&mut buffer)`, then read the
+  buffer once the borrow ends.
+- **Pipeline-side narration is tested through a recorder**, not through `Status`: a `Progress` impl
+  that appends to a `Mutex<Vec<String>>`, so the tests compare event *sequences* across thread
+  counts without any formatting in the way.
 
 Two habits specific to the trace tests:
 
@@ -472,7 +558,9 @@ no digest here because it is a concatenation — check its row count instead,
 
 ## Reference data
 
-`forti_sample.cef` — 14 real Fortinet FortiGate lines, syslog-prefixed. It is the de facto fixture
+`forti_sample.cef` — 14 real Fortinet FortiGate lines, syslog-prefixed. **It is not tracked in
+git**, so a fresh clone has no fixture and `the_sample_conversion_matches_its_recorded_digest`
+fails until the file is restored beside `Cargo.toml`. It is the de facto fixture
 because it contains most of the hard cases: unquoted multi-word values (`United States`), an
 embedded pipe inside an extension value (`FTNTFGTrawdata`), `\=` escapes, a comma inside a value,
 and a duplicate `duser=` on line 7. Note Fortinet writes `CEF: 0` with a space, which
@@ -500,13 +588,26 @@ Nothing reads them; they predate the current CLI and can be deleted.
   describes (0.14 s against 0.08 s on 110 MB). Hashing the inputs in parallel would fix that;
   the ordering constraint in `Transcript::gather` (hash *after* the passes) must survive it.
 - `-t`'s three extra reads are not covered by the memory budget, though they are bounded (64 KiB).
+- `-v` announces a window before reading it, so a file whose size is an exact multiple of the
+  budget gets one last `read` line for the window that comes back empty. Reporting after the read
+  instead would fix it and lose the point of the line, which is to name a big file as it starts.
+- `-v` reports no progress *within* a group, so a single 1.5 GiB window is one `converting` line
+  and then silence until it is done. Per-chunk reporting would have to come from the workers,
+  which invariant 20 rules out.
 - Branch is `main`; `.gitignore` is untracked.
 - No license file yet.
 
 ## State at handover
 
-Feature-complete for what has been asked so far, and green: 99 tests pass, `cargo fmt --check` is
-clean, and all three build profiles emit zero warnings.
+Feature-complete for what has been asked so far: 122 tests, and `rustfmt --check` is clean.
+
+**Verify with `cargo test` before trusting that count.** The `-v` work was authored in an
+environment with no crates.io access, so `cargo build` and `cargo test` could not run there. What
+*was* verified: the whole crate type-checks (`main.rs` and `trace.rs` included, tests and all)
+against hand-written stand-ins for clap/sha2/whoami/chrono, and the 72 tests in the modules that
+need no external crate — `custom_structures.rs`, `pipeline.rs`, `status.rs` — were compiled and
+run for real, including the new ones, each checked against a mutation that makes it fail. The 50
+tests in `main.rs` and `trace.rs` were type-checked but not executed; none of them were touched.
 
 1.2.0 is the speedup release: **~11× faster** (110 MB: 0.92 s → 0.08 s; 1.5 GB: 13.1 s → 1.2 s)
 in exchange for the constant-memory guarantee, which the user traded away deliberately with a
@@ -523,6 +624,14 @@ The README was then stripped of every performance figure at the user's request �
 described there qualitatively and nowhere numerically. That is a standing convention, not a gap
 to fill in later; the numbers, the corpora and the method all live in this file instead. See
 *CLI surface* for the two things in the README that resemble measurements but are not.
+
+`-v` was then rebuilt as a narration rather than two debug prints (settings summary, input list,
+and both passes reporting as they go), which is where `status.rs`, the `Progress` trait and
+invariant 20 come from. The version was deliberately **not** bumped: the user framed this as the
+first step of the `-v` work, so the changelog row and the `1.x` bump belong to whatever finishes
+it. Nothing about the CSV, the transcript, or the memory contract changed, and the benchmarks
+above were not re-measured because nothing on the hot path moved — the per-line cost of the new
+row counter is one increment, and every report is per file or per group.
 
 No known bugs are outstanding.
 

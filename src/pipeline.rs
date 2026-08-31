@@ -49,6 +49,33 @@ const GROW_STEP: usize = 1024 * 1024;
 const CHUNK_MIN: usize = 256 * 1024;
 const CHUNK_MAX: usize = 4 * 1024 * 1024;
 
+// What a conversion reports about its own progress, for -v. The pipeline
+// knows nothing about how any of it is presented; src/status.rs does the
+// wording.
+//
+// Every call is made from the single-threaded group loop and never from a
+// worker, so a run narrates itself identically whatever the thread count --
+// the same reason the key merge and the row writes are ordered. Reporting is
+// per file and per group, never per line, so an attached sink costs nothing
+// measurable.
+pub trait Progress {
+    // A file is about to be read: the whole of it, or -- for one too big for
+    // the memory budget -- its `window`th window, numbered from 1.
+    fn reading(&self, path: &Path, bytes: u64, window: Option<usize>);
+
+    // A group of loaded bytes has been scanned for keys. `keys` is the running
+    // total across the phase, not this group's own contribution.
+    fn scanned(&self, bytes: usize, keys: usize);
+
+    // A file, or one window of one, is about to be rendered into rows. Phase B
+    // re-reads only when the input did not fit in one group, so this -- and
+    // not reading() -- is what names the file being converted in both modes.
+    fn rendering(&self, path: &Path, bytes: usize);
+
+    // A group has been rendered and written.
+    fn rendered(&self, bytes: usize, rows: usize);
+}
+
 // One conversion, holding what may be retained between the two phases.
 pub struct Conversion<'a> {
     inputs: &'a [PathBuf],
@@ -61,6 +88,8 @@ pub struct Conversion<'a> {
     // The one window group, kept between the phases when the whole input fit
     // inside it during discover_keys().
     retained: Option<Vec<Segment<'a>>>,
+    // Where -v's narration goes; None when nothing is watching.
+    progress: Option<&'a dyn Progress>,
 }
 
 // One contiguous run of complete lines from one input, still raw bytes: UTF-8
@@ -103,7 +132,25 @@ impl<'a> Conversion<'a> {
             budget: MEMORY_BUDGET,
             chunk_target: None,
             retained: None,
+            progress: None,
         }
+    }
+
+    // Narrate this conversion. Off by default, so a run says nothing unless -v
+    // asked it to.
+    pub fn report_to(&mut self, progress: &'a dyn Progress) {
+        self.progress = Some(progress);
+    }
+
+    // Both are derived, not configured, which is exactly why -v reports them:
+    // how many workers ran, and the budget that decides whether the inputs are
+    // read once or twice.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
     }
 
     // Phase A: the union of every extension key across every input, in
@@ -113,7 +160,7 @@ impl<'a> Conversion<'a> {
         let mut seen: FxHashSet<String> = FxHashSet::default();
 
         self.retained = None;
-        let mut reader = GroupReader::new(self.inputs, self.budget);
+        let mut reader = GroupReader::new(self.inputs, self.budget, self.progress);
         let mut first = true;
         while let Some(group) = reader.next_group()? {
             let chunks = chunks_of(&group, self.chunk_target_for(&group));
@@ -129,6 +176,10 @@ impl<'a> Conversion<'a> {
                         unique_keys.push(key.to_string());
                     }
                 }
+            }
+
+            if let Some(progress) = self.progress {
+                progress.scanned(group_bytes(&group), unique_keys.len());
             }
 
             // Keep the bytes for the render phase only when this is provably
@@ -174,7 +225,7 @@ impl<'a> Conversion<'a> {
         match self.retained.take() {
             Some(group) => self.render_group(&group, &column_index, &mut writer, output)?,
             None => {
-                let mut reader = GroupReader::new(self.inputs, self.budget);
+                let mut reader = GroupReader::new(self.inputs, self.budget, self.progress);
                 while let Some(group) = reader.next_group()? {
                     self.render_group(&group, &column_index, &mut writer, output)?;
                 }
@@ -188,10 +239,9 @@ impl<'a> Conversion<'a> {
 
     fn chunk_target_for(&self, group: &[Segment<'_>]) -> usize {
         self.chunk_target.unwrap_or_else(|| {
-            let group_bytes: usize = group.iter().map(|s| s.bytes.len()).sum();
             // Aim for a few chunks per worker so a slow chunk can't strand the
             // rest of the pool behind it.
-            (group_bytes / (self.threads * 4)).clamp(CHUNK_MIN, CHUNK_MAX)
+            (group_bytes(group) / (self.threads * 4)).clamp(CHUNK_MIN, CHUNK_MAX)
         })
     }
 
@@ -213,10 +263,24 @@ impl<'a> Conversion<'a> {
         let workers = self.threads.min(chunks.len());
         let format = self.format;
 
-        let next = AtomicUsize::new(0);
-        let (tx, rx) = mpsc::sync_channel::<(usize, Result<Vec<u8>, String>)>(workers * 2);
+        // Announced before the workers start, in input order, so the narration
+        // does not depend on which chunk a thread happened to pick up.
+        if let Some(progress) = self.progress {
+            for segment in group {
+                progress.rendering(segment.path, segment.bytes.len());
+            }
+        }
 
-        std::thread::scope(|scope| {
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = mpsc::sync_channel::<(usize, Result<(Vec<u8>, usize), String>)>(workers * 2);
+
+        // Counted here rather than by the workers: the drain below is already
+        // ordered, so the total cannot depend on the scheduling either.
+        let mut rows = 0usize;
+
+        // Annotated because the closure's error type is only pinned by a `?`
+        // several statements down inside it.
+        let outcome: Result<(), String> = std::thread::scope(|scope| {
             let next = &next;
             let chunks = &chunks;
             for _ in 0..workers {
@@ -241,7 +305,7 @@ impl<'a> Conversion<'a> {
             // receiver below would never see the channel close.
             drop(tx);
 
-            let mut pending: HashMap<usize, Result<Vec<u8>, String>> = HashMap::new();
+            let mut pending: HashMap<usize, Result<(Vec<u8>, usize), String>> = HashMap::new();
             let mut next_write = 0;
             for (i, rendered) in rx {
                 pending.insert(i, rendered);
@@ -249,15 +313,28 @@ impl<'a> Conversion<'a> {
                 // error surfaces at its place in the input, not whenever its
                 // chunk happened to finish.
                 while let Some(rendered) = pending.remove(&next_write) {
-                    writer.write_all(&rendered?).map_err(|error| {
+                    let (bytes, written) = rendered?;
+                    writer.write_all(&bytes).map_err(|error| {
                         format!("failed writing '{}': {error}", output.display())
                     })?;
+                    rows += written;
                     next_write += 1;
                 }
             }
             Ok(())
-        })
+        });
+        outcome?;
+
+        if let Some(progress) = self.progress {
+            progress.rendered(group_bytes(group), rows);
+        }
+        Ok(())
     }
+}
+
+// How much of the budget a loaded group holds.
+fn group_bytes(group: &[Segment<'_>]) -> usize {
+    group.iter().map(|segment| segment.bytes.len()).sum()
 }
 
 // ---------- reading ----------
@@ -271,21 +348,27 @@ struct GroupReader<'a> {
     next_file: usize,
     // A file mid-windowing: the open handle and the carried partial line.
     open: Option<OpenFile<'a>>,
+    progress: Option<&'a dyn Progress>,
 }
 
 struct OpenFile<'a> {
     path: &'a Path,
     file: File,
     carry: Vec<u8>,
+    // Both only for the narration: the size is the whole file's, and the
+    // counter says which window of it is being read.
+    size: u64,
+    windows: usize,
 }
 
 impl<'a> GroupReader<'a> {
-    fn new(inputs: &'a [PathBuf], budget: usize) -> Self {
+    fn new(inputs: &'a [PathBuf], budget: usize, progress: Option<&'a dyn Progress>) -> Self {
         GroupReader {
             inputs,
             budget,
             next_file: 0,
             open: None,
+            progress,
         }
     }
 
@@ -305,6 +388,10 @@ impl<'a> GroupReader<'a> {
             // A file mid-windowing continues before anything else is loaded.
             if let Some(open) = self.open.as_mut() {
                 let path = open.path;
+                open.windows += 1;
+                if let Some(progress) = self.progress {
+                    progress.reading(path, open.size, Some(open.windows));
+                }
                 let (window, exhausted) =
                     read_window(&mut open.file, &mut open.carry, self.budget - used, path)?;
                 if exhausted {
@@ -339,6 +426,8 @@ impl<'a> GroupReader<'a> {
                     path,
                     file,
                     carry: Vec::new(),
+                    size,
+                    windows: 0,
                 });
                 self.next_file += 1;
                 continue;
@@ -348,6 +437,9 @@ impl<'a> GroupReader<'a> {
                 return Ok(Some(group)); // doesn't fit; it starts the next group
             }
 
+            if let Some(progress) = self.progress {
+                progress.reading(path, size, None);
+            }
             let bytes = std::fs::read(path)
                 .map_err(|error| format!("failed reading '{}': {error}", path.display()))?;
             self.next_file += 1;
@@ -602,17 +694,21 @@ impl Renderer {
         }
     }
 
-    // One chunk in, its CSV rows out. Writing into a Vec cannot fail, so this
-    // stays infallible; real I/O errors belong to the writer thread.
+    // One chunk in, its CSV rows out, with how many rows those are: a line
+    // that does not match the format is skipped, so the count is not the
+    // chunk's line count and -v should not report it as one. Writing into a
+    // Vec cannot fail, so this stays infallible; real I/O errors belong to the
+    // writer thread.
     fn render_chunk(
         &mut self,
         chunk: Chunk<'_>,
         format: LogFormat,
         column_index: &FxHashMap<&str, usize>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, usize), String> {
         let text = chunk_text(chunk)?;
         let mut out = Vec::with_capacity(text.len());
         let base = text.as_ptr() as usize;
+        let mut rows = 0usize;
 
         for line in complete_lines(text) {
             let Some(parsed) = ParsedLine::parse(line.trim_end(), format) else {
@@ -675,8 +771,9 @@ impl Renderer {
                     })),
             )
             .expect("writing a row to memory cannot fail");
+            rows += 1;
         }
-        Ok(out)
+        Ok((out, rows))
     }
 }
 
@@ -779,9 +876,10 @@ fn write_csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     // A deliberate copy of main.rs's helper: there is no lib target and no
-    // dev-dependencies, so a shared one would need a fourth file to live in.
+    // dev-dependencies, so a shared one would need a file of its own.
     fn temp_path(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -846,6 +944,83 @@ mod tests {
         for path in paths {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    // A Progress sink that keeps what it was told, in the order it was told.
+    // File names rather than whole paths, so an event line stays readable in a
+    // failure message.
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<String>>,
+        rows: AtomicUsize,
+    }
+
+    impl Recorder {
+        fn push(&self, event: String) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn matching(&self, prefix: &str) -> Vec<String> {
+            self.events()
+                .into_iter()
+                .filter(|event| event.starts_with(prefix))
+                .collect()
+        }
+
+        fn rows(&self) -> usize {
+            self.rows.load(Ordering::Relaxed)
+        }
+    }
+
+    fn name_of(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    impl Progress for Recorder {
+        fn reading(&self, path: &Path, bytes: u64, window: Option<usize>) {
+            self.push(format!("read {} {bytes} {window:?}", name_of(path)));
+        }
+
+        fn scanned(&self, bytes: usize, keys: usize) {
+            self.push(format!("scanned {bytes} {keys}"));
+        }
+
+        fn rendering(&self, path: &Path, bytes: usize) {
+            self.push(format!("rendering {} {bytes}", name_of(path)));
+        }
+
+        fn rendered(&self, bytes: usize, rows: usize) {
+            self.rows.fetch_add(rows, Ordering::Relaxed);
+            self.push(format!("rendered {bytes} {rows}"));
+        }
+    }
+
+    // Runs a conversion with a sink attached and returns everything it heard.
+    fn narrate(
+        inputs: &[PathBuf],
+        format: LogFormat,
+        budget: usize,
+        threads: usize,
+    ) -> (Recorder, String) {
+        let output = temp_path("out");
+        let recorder = Recorder::default();
+
+        let mut conversion = Conversion::new(inputs, format);
+        conversion.budget = budget;
+        conversion.threads = threads;
+        conversion.chunk_target = Some(1);
+        conversion.report_to(&recorder);
+
+        let keys = conversion.discover_keys().unwrap();
+        conversion.write_csv(&keys, &output).unwrap();
+
+        let csv = std::fs::read_to_string(&output).unwrap();
+        let _ = std::fs::remove_file(&output);
+        (recorder, csv)
     }
 
     // ---------- CSV writing ----------
@@ -1004,6 +1179,82 @@ mod tests {
         let csv = convert_with(&inputs, LogFormat::Extension, usize::MAX, 1, None);
 
         assert_eq!(csv.lines().collect::<Vec<_>>(), ["a,b,c", "x=1,plain,y=2"]);
+        remove(&inputs);
+    }
+
+    // ---------- progress reporting ----------
+
+    #[test]
+    fn the_narration_does_not_depend_on_the_thread_count() {
+        // Same contract as the output itself: every report is made from the
+        // group loop, so nothing about a run's account of itself may come from
+        // whichever worker finished first.
+        let inputs = write_inputs(&WINDOW_FODDER);
+        let (serial, _) = narrate(&inputs, LogFormat::Extension, usize::MAX, 1);
+
+        for threads in [2, 4, 8] {
+            let (parallel, _) = narrate(&inputs, LogFormat::Extension, usize::MAX, threads);
+            assert_eq!(parallel.events(), serial.events(), "threads {threads}");
+        }
+        remove(&inputs);
+    }
+
+    #[test]
+    fn a_retained_run_reports_one_read_per_input_and_none_in_the_second_pass() {
+        let inputs = write_inputs(&["a=1\n", "b=2\n"]);
+        let (recorder, _) = narrate(&inputs, LogFormat::Extension, usize::MAX, 2);
+
+        // Both files fit one group, so phase B re-parses from memory: the two
+        // reads are phase A's, and phase B only reports what it converts.
+        assert_eq!(recorder.matching("read ").len(), 2);
+        assert_eq!(recorder.matching("scanned ").len(), 1);
+        assert_eq!(recorder.matching("rendering ").len(), 2);
+        assert_eq!(recorder.matching("rendered ").len(), 1);
+        remove(&inputs);
+    }
+
+    #[test]
+    fn a_windowed_run_reports_every_window_of_every_pass() {
+        // Two 4-byte lines under a 4-byte budget: one window each, plus the
+        // read that turns up empty and proves the file is exhausted.
+        let inputs = write_inputs(&["a=1\na=2\n"]);
+        let (recorder, _) = narrate(&inputs, LogFormat::Extension, 4, 1);
+
+        let reads = recorder.matching("read ");
+        let window = |n| format!("Some({n})");
+        assert_eq!(reads.len(), 6, "{reads:?}");
+        assert!(reads[0].ends_with(&window(1)), "{reads:?}");
+        assert!(reads[1].ends_with(&window(2)), "{reads:?}");
+        // The whole file's size is what a window line reports, since how much
+        // of it the window took is only known once the read is done.
+        assert!(reads[0].contains(" 8 "), "{reads:?}");
+        // Windows are numbered afresh for the second pass.
+        assert_eq!(&reads[..3], &reads[3..]);
+        remove(&inputs);
+    }
+
+    #[test]
+    fn the_reported_row_count_leaves_out_the_lines_that_were_skipped() {
+        // The middle line is not CEF, so it never becomes a row; a count of
+        // lines read would say three.
+        let inputs = write_inputs(&[
+            "CEF:0|v|p|1|c|n|3|a=1\nnot a cef line at all\nCEF:0|v|p|1|c|n|3|a=2\n",
+        ]);
+        let (recorder, csv) = narrate(&inputs, LogFormat::Plain, usize::MAX, 4);
+
+        assert_eq!(recorder.rows(), 2);
+        assert_eq!(recorder.rows(), csv.lines().count() - 1); // minus the header
+        remove(&inputs);
+    }
+
+    #[test]
+    fn every_group_of_a_windowed_run_is_counted_into_the_row_total() {
+        let inputs = write_inputs(&["a=1\n", "a=2\n", "a=3\n"]);
+        let (recorder, csv) = narrate(&inputs, LogFormat::Extension, 4, 2);
+
+        assert!(recorder.matching("rendered ").len() > 1, "one group only");
+        assert_eq!(recorder.rows(), 3);
+        assert_eq!(recorder.rows(), csv.lines().count() - 1);
         remove(&inputs);
     }
 
