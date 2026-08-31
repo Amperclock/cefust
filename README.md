@@ -24,6 +24,8 @@ out for you and emits one CSV with a consistent header.
 - Unquoted multi-word values (`FTNTFGTdstcountry=United States`) parsed correctly
 - `--trace` writes a chain-of-custody transcript beside the CSV, with a SHA-256
   for every file read and written
+- `--verbose` narrates the run: what was resolved, which files are being read,
+  and where each pass has got to
 
 ## Install
 
@@ -42,8 +44,9 @@ Usage: cefust [OPTIONS] --input <INPUT>
 Options:
   -i, --input <INPUT>        CEF file, or a directory of them, to convert
   -o, --output <OUTPUT>      Destination CSV [default: output.csv]
-  -v, --verbose              List the resolved input files and the discovered
-                             extension keys
+  -v, --verbose              Narrate the run: the resolved settings and input
+                             files, then each pass as it happens, with the
+                             extension keys it discovered
   -f, --format <LOG_FORMAT>  How much CEF envelope wraps each line
                              [default: extension] [possible values: syslog, plain, extension]
   -e, --ext <EXT>            Which files to pick up when --input names a
@@ -104,6 +107,70 @@ always follow. Lines that don't match the chosen format are skipped.
 - A traced run drops a second artifact (`..._summary.txt`) beside the CSV. If that
   lands inside the scanned directory *and* matches `--ext`, a later run would pick
   it up as an input; `cefust` refuses that too rather than overwriting it
+
+## Watching a run (`-v`)
+
+Without `-v`, a conversion prints one line and gets on with it. With it, the run
+narrates itself: the settings it resolved, the files it is about to read, and
+where each of the two passes has got to.
+
+```bash
+cefust -i /var/log/cef -o merged.csv -f syslog -v
+```
+
+```
+cefust 1.2.0
+
+  input     /var/log/cef   (directory, *.cef)
+  output    merged.csv
+  format    syslog
+  trace     off
+  threads   8
+  memory    1.5 GiB budget
+
+files (2, 33.0 KiB)
+  /var/log/cef/traffic.cef   21.0 KiB
+  /var/log/cef/utm.cef       12.0 KiB
+
+pass 1/2  scanning for extension keys
+  read traffic.cef (21.0 KiB)
+  read utm.cef (12.0 KiB)
+  scanned 33.0 KiB, 18 keys so far
+  18 extension keys -> 28 columns, in 0.4 ms
+    deviceExternalId, FTNTFGTlogid, cat, FTNTFGTsubtype, src, spt, dst, dpt,
+    proto, act, FTNTFGTdstcountry, FTNTFGTsrccountry, out, in, request, msg,
+    FTNTFGTcatdesc, duser
+
+pass 2/2  writing rows
+  converting traffic.cef (21.0 KiB)
+  converting utm.cef (12.0 KiB)
+  rendered 33.0 KiB, 101 rows
+  101 rows -> merged.csv (23.0 KiB), in 0.3 ms
+
+done, both passes in 0.7 ms
+```
+
+Reading it:
+
+- **The settings block** is what the run resolved, defaults included — the format
+  it will parse with, how many worker threads it found, and the memory budget that
+  decides whether the inputs are read once or twice.
+- **`files`** lists every input in the order it will be read, so a `--ext` filter
+  or a directory that picked up more than you expected shows up before any work
+  starts.
+- **`pass 1/2`** is the key scan. `read` marks a file starting; `scanned` closes a
+  group of loaded bytes with the running key total. The pass ends with the column
+  layout: the extension keys, plus the header columns the format contributes.
+- **`pass 2/2`** is the conversion. `converting` marks a file starting, `rendered`
+  closes a group with the rows it produced, and the last line names the CSV.
+
+An input larger than the memory budget is read in windows, and both passes say so
+(`read big.cef (2.1 GiB) window 2`). Only then does `pass 2/2` report reads of its
+own: below the budget the inputs are read once, in pass 1, and pass 2 re-parses
+them from memory.
+
+The closing time covers the two passes, the same figure `--trace` records as the
+conversion — not the hashing a traced run does afterwards.
 
 ## Forensic transcript (`-t`)
 
@@ -253,13 +320,14 @@ unescaping is parsed with **zero allocations**.
 cargo test
 ```
 
-99 unit tests covering the parser internals (escaping, header splitting, the
+122 unit tests covering the parser internals (escaping, header splitting, the
 tokenizer's ambiguity handling, the word-at-a-time scans against a naive one,
 malformed input), the pipeline (window boundaries, lines longer than a window,
 thread-count determinism, CSV quoting), path and permission validation, end-to-end
-conversion for all three formats, and the trace transcript (digests against
-published SHA-256 vectors, destination validation, and the recorded hashes checked
-against an independent computation).
+conversion for all three formats, the trace transcript (digests against published
+SHA-256 vectors, destination validation, and the recorded hashes checked against an
+independent computation), and what `-v` prints (the formatting, and a run's account
+of itself being the same whatever the thread count).
 
 The end-to-end tests include a golden digest: converting `forti_sample.cef` must
 produce the exact SHA-256 the sample transcript above records, so no optimization

@@ -8,6 +8,7 @@ use clap::Parser;
 
 mod custom_structures;
 mod pipeline;
+mod status;
 mod trace;
 use custom_structures::LogFormat;
 
@@ -23,7 +24,8 @@ struct Args {
     /// Destination CSV
     #[arg(short = 'o', long = "output", default_value = "output.csv")]
     output: PathBuf,
-    /// List the resolved input files and the discovered extension keys
+    /// Narrate the run: the resolved settings and input files, then each pass
+    /// as it happens, with the extension keys it discovered
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
     /// How much CEF envelope wraps each line
@@ -60,21 +62,43 @@ fn main() {
         check_trace_destination(&inputs, &args.output).unwrap_or_else(|error| fail(error))
     });
 
-    println!(
-        "{} file(s) -> {} ({:?} format)",
-        inputs.len(),
-        args.output.display(),
-        format
-    );
-    if args.verbose {
-        for path in &inputs {
-            println!("  {}", path.display());
+    // Declared before the converter, which borrows it for the whole run.
+    // Without -v nothing is narrated and the one-line summary below is all
+    // that reaches the terminal.
+    let status = args.verbose.then(|| status::Status::new(std::io::stdout()));
+
+    let mut converter = pipeline::Conversion::new(&inputs, format);
+    match status.as_ref() {
+        Some(status) => {
+            status.settings(&status::Settings {
+                input: &args.input,
+                directory: args.input.is_dir(),
+                ext: &args.ext,
+                output: &args.output,
+                format,
+                trace: trace_dest.as_deref(),
+                // Derived inside the pipeline, so they are read back out of it
+                // rather than recomputed here.
+                threads: converter.threads(),
+                budget: converter.budget(),
+            });
+            status.files(&inputs);
+            converter.report_to(status);
         }
+        None => println!(
+            "{} file(s) -> {} ({} format)",
+            inputs.len(),
+            args.output.display(),
+            format.name()
+        ),
     }
 
-    // Timed in two segments so the debug print between them stays out of the
+    if let Some(status) = status.as_ref() {
+        status.scanning();
+    }
+
+    // Timed in two segments so the status output between them stays out of the
     // figure: what --trace reports is the conversion, not the terminal.
-    let mut converter = pipeline::Conversion::new(&inputs, format);
     let clock = Instant::now();
 
     // Phase A: the union of extension keys across every input, so the single
@@ -83,8 +107,9 @@ fn main() {
         .discover_keys()
         .unwrap_or_else(|error| fail(error));
     let mut conversion = clock.elapsed();
-    if args.verbose {
-        println!("{:?}", extension_keys);
+    if let Some(status) = status.as_ref() {
+        status.columns(format, &extension_keys, conversion);
+        status.writing();
     }
 
     // Phase B: render every row and stream the CSV out.
@@ -92,7 +117,11 @@ fn main() {
     converter
         .write_csv(&extension_keys, &args.output)
         .unwrap_or_else(|error| fail(error));
-    conversion += clock.elapsed();
+    let rendering = clock.elapsed();
+    conversion += rendering;
+    if let Some(status) = status.as_ref() {
+        status.wrote(&args.output, rendering);
+    }
 
     if let Some(dest) = trace_dest {
         let run = trace::Run {
@@ -110,6 +139,12 @@ fn main() {
             Ok(()) => println!("trace -> {}", dest.display()),
             Err(error) => eprintln!("warning: could not write the trace file: {error}"),
         }
+    }
+
+    // Last, so it closes a traced run too -- and reporting the two passes
+    // only, exactly as the transcript does.
+    if let Some(status) = status.as_ref() {
+        status.done(conversion);
     }
 }
 

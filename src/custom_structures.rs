@@ -13,6 +13,16 @@ pub enum LogFormat {
 }
 
 impl LogFormat {
+    // What -f calls this format. Debug prints the variant ("Syslog"), which is
+    // not what anything echoing the settings back should show the operator.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogFormat::Syslog => "syslog",
+            LogFormat::Plain => "plain",
+            LogFormat::Extension => "extension",
+        }
+    }
+
     // CSV columns this format contributes ahead of the extension keys.
     pub fn header_columns(self) -> &'static [&'static str] {
         const CEF: [&str; 7] = [
