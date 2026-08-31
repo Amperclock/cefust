@@ -556,6 +556,30 @@ no digest here because it is a concatenation — check its row count instead,
 `(143360 + 10240) * 14 + 1` = 2,150,401, which is what catches a dropped window.
 `forti_sample.cef`'s own digest needs no note here: it is pinned in a test.
 
+### Checking a change that should cost nothing
+
+The `-v` work claimed to be free rather than fast, which needs the opposite of a benchmark: an A/B
+against the pre-change binary that fails to find a difference, on a machine whose noise floor has
+been measured. The method, when the corpora and the M2 Pro are not to hand:
+
+1. Build two binaries from the same corpus-driving `main`, one against `git show HEAD~1:src/pipeline.rs`
+   and one against the working tree, identical `rustc` flags.
+2. Diff the output digests first — byte-identical or the timing does not matter.
+3. Run them **interleaved** (A/B/A/B, 15 reps, warm cache), not one arm then the other: on a shared
+   machine the drift between two blocks is larger than anything worth measuring.
+4. Run the same binary against *itself* as a control. That A/A delta is the resolution; a real
+   delta smaller than it has not been measured, whatever sign it carries.
+
+Done that way for the `-v` change on a 4-core Xeon 2.80 GHz over a 110 MB synthetic corpus
+(343,680 lines, so ~2.4× more lines per byte than the corpus table above, which is the direction
+that flatters a per-line regression into visibility). **Not comparable to the table above** —
+different hardware, different corpus. The A/A control came out at 0.25% on the minimum; old vs new
+landed inside that band and changed sign between configurations, single- and multi-threaded, in
+both modes. Peak RSS matched to 0.2 MiB. Which is what the accounting predicts: the only
+unconditional addition to the hot path is one `usize` increment per rendered row, ~0.02% of a
+single-threaded run at that line count, and everything else `-v` does is per file or per group.
+
+
 ## Reference data
 
 `forti_sample.cef` — 14 real Fortinet FortiGate lines, syslog-prefixed. **It is not tracked in
